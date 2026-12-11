@@ -27,6 +27,9 @@ jobs:
         run: |
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > app/dilekci-ai-pro-kalici.jks
 
+      - name: Check Keystore SHA256
+        run: sha256sum app/dilekci-ai-pro-kalici.jks
+
       - name: Build Signed APK
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -36,6 +39,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Dilekci-IPTV-Scanner-AI-Pro-KALICI
+          name: Dilekci-IPTV-Scanner-AI-Pro-Signed
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
