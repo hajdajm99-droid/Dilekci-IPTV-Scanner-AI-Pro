@@ -21,11 +21,21 @@ jobs:
       - name: Check Android SDK
         run: ls "$ANDROID_HOME/platforms"
 
-      - name: Build APK
-        run: gradle assembleDebug
+      - name: Prepare Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > app/dilekci-ai-pro-kalici.jks
+
+      - name: Build Signed APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle clean assembleRelease
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Dilekci-IPTV-Scanner-AI-Pro-V1
-          path: app/build/outputs/apk/debug/*.apk
+          name: Dilekci-IPTV-Scanner-AI-Pro-KALICI
+          path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
