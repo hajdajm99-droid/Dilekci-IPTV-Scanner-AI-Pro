@@ -23,6 +23,35 @@ public class MainActivity extends Activity {
     private final Handler timer = new Handler(Looper.getMainLooper());
     private final LinkedHashMap<String,String> queue = new LinkedHashMap<>();
     private int generation=0;
+    private Uri exportUri;
+    private String exportName;
+    private final LinkedHashMap<String,String> successful = new LinkedHashMap<>();
+    private void saveSuccessful(String url,String name) throws IOException {
+        successful.put(url,name);
+        StringBuilder text=new StringBuilder("#EXTM3U\n");
+        for(Map.Entry<String,String> e:successful.entrySet()) text.append("#EXTINF:-1,").append(e.getValue().replace('\n',' ').replace('\r',' ')).append('\n').append(e.getKey()).append('\n');
+        if(android.os.Build.VERSION.SDK_INT>=29){
+            if(exportUri==null){
+                android.content.ContentValues values=new android.content.ContentValues();
+                values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,exportName);
+                values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"audio/x-mpegurl");
+                values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,android.os.Environment.DIRECTORY_DOWNLOADS);
+                exportUri=getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,values);
+                if(exportUri==null)throw new IOException("Dosya oluşturulamadı");
+            }
+            try(OutputStream out=getContentResolver().openOutputStream(exportUri,"wt")){if(out==null)throw new IOException();out.write(text.toString().getBytes(StandardCharsets.UTF_8));}
+        }else{try(FileOutputStream out=openFileOutput(exportName,MODE_PRIVATE)){out.write(text.toString().getBytes(StandardCharsets.UTF_8));}}
+    }
+    private byte[] bounded(InputStream in,int limit) throws IOException {
+        ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] b=new byte[8192];int n;
+        while((n=in.read(b))!=-1){if(out.size()+n>limit)throw new IOException("Boyut sınırı");out.write(b,0,n);}return out.toByteArray();
+    }
+    private void parseLocal(byte[] bytes,LinkedHashMap<String,String> found){
+        String text=new String(bytes,StandardCharsets.UTF_8);String name="Kanal";
+        if(text.contains("#EXT-X-"))return;
+        for(String raw:text.split("\\r?\\n")){String line=raw.trim();if(line.startsWith("#EXTINF:")){int comma=line.indexOf(',');name=comma<0?"Kanal":line.substring(comma+1);}else if(line.startsWith("https://")){found.putIfAbsent(line,name);name="Kanal";}}
+    }
+
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         LinearLayout layout = new LinearLayout(this);
@@ -30,7 +59,7 @@ public class MainActivity extends Activity {
         layout.setPadding(32,32,32,32);
         layout.setBackgroundColor(Color.rgb(15,23,42));
         addText(layout,"DİLEKÇİ IPTV SCANNER AI PRO",25);
-        addText(layout,"V6 - Dünya kataloğu ve kalite testi",18);
+        addText(layout,"V7.2 - Xtream ve katalog arama",18);
         EditText command = new EditText(this);
         command.setSingleLine(true);
         command.setTextColor(Color.WHITE);
@@ -49,6 +78,21 @@ public class MainActivity extends Activity {
         Button download = new Button(this);
         download.setText("M3U İNDİR VE LİSTELE");
         layout.addView(download);
+        Button xtream = new Button(this); xtream.setText("XTREAM CODES (İZİNLİ HESAP)"); layout.addView(xtream);
+        xtream.setOnClickListener(v -> {
+            LinearLayout fields=new LinearLayout(this); fields.setOrientation(LinearLayout.VERTICAL);
+            EditText server=new EditText(this); server.setHint("https://sunucu:port"); server.setSingleLine(true); fields.addView(server);
+            EditText user=new EditText(this); user.setHint("Kullanıcı adı"); user.setSingleLine(true); fields.addView(user);
+            EditText pass=new EditText(this); pass.setHint("Şifre"); pass.setSingleLine(true); pass.setInputType(129); fields.addView(pass);
+            new android.app.AlertDialog.Builder(this).setTitle("İzinli Xtream hesabı").setMessage("Yalnızca sağlayıcınızın izin verdiği hesabı kullanın. Liste adresi giriş bilgilerinizi içerebilir; paylaşmayın.").setView(fields).setNegativeButton("İptal",null).setPositiveButton("Listeyi yükle",(d,w)->{
+                try {
+                    URL base=new URL(server.getText().toString().trim());
+                    if(!"https".equalsIgnoreCase(base.getProtocol())||base.getHost().isEmpty()||base.getUserInfo()!=null||base.getQuery()!=null||base.getRef()!=null||user.length()==0||pass.length()==0)throw new IOException();
+                    String link=base.toExternalForm().replaceAll("/+$","")+"/get.php?username="+Uri.encode(user.getText().toString())+"&password="+Uri.encode(pass.getText().toString())+"&type=m3u_plus&output=m3u8";
+                    address.setText(link); download.performClick(); address.setText("");
+                }catch(Exception e){Toast.makeText(this,"HTTPS sunucu ve hesap bilgilerini kontrol edin.",Toast.LENGTH_LONG).show();}
+            }).show();
+        });
         TextView result = addText(layout,"Yalnızca erişim izniniz olan listeleri kullanın.",18);
         search.setOnClickListener(v -> {
             String query = command.getText().toString().trim();
@@ -109,15 +153,15 @@ public class MainActivity extends Activity {
                     try(FileOutputStream file=openFileOutput("indirilen_liste.m3u",MODE_PRIVATE)) { file.write(bytes); }
                     StringBuilder display=new StringBuilder("Bulunan benzersiz kanal: "+channels.size()+"\nListe uygulama içine kaydedildi.\nYayınlar henüz test edilmedi.\n\n");
                     int i=0;
-                    for(String title:channels.values()) { if(i>=200){display.append("\nİlk 200 kanal gösteriliyor.");break;} display.append(++i).append(". ").append(title).append('\n'); }
-                    runOnUiThread(()->{queue.clear(); queue.putAll(channels); result.setText(display.toString());download.setEnabled(true);search.setEnabled(true);});
+                    for(String title:channels.values()) { display.append(++i).append(". ").append(title).append('\n'); }
+                    runOnUiThread(()->{generation++; preview.stopPlayback(); queue.clear(); queue.putAll(channels); result.setText(display.toString());download.setEnabled(true);search.setEnabled(true);status.setText("Liste hazır: "+queue.size()+". Kalite testini başlatın.");});
                 } catch(Exception e) { runOnUiThread(()->{result.setText("Liste indirilemedi veya okunamadı. HTTPS adresini ve liste biçimini kontrol edin.");download.setEnabled(true);search.setEnabled(true);}); }
             }).start();
         });
-        Button local = new Button(this); local.setText("DOSYADAN YÜKLE (M3U / TXT)"); layout.addView(local);
+        Button local = new Button(this); local.setText("DOSYADAN YÜKLE (M3U / M3U8 / TXT / ZIP)"); layout.addView(local);
         local.setOnClickListener(v -> { Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT); pick.setType("*/*"); pick.addCategory(Intent.CATEGORY_OPENABLE); startActivityForResult(pick,61); });
         Button scan=new Button(this); scan.setText("KALİTE TESTİNİ BAŞLAT"); layout.addView(scan);
-        scan.setOnClickListener(v -> { if(queue.isEmpty()) {status.setText("Önce izinli liste yükleyin.");return;} generation++; test(new ArrayList<>(queue.keySet()),0,0,generation); });
+        scan.setOnClickListener(v -> { if(queue.isEmpty()) {status.setText("Önce izinli liste yükleyin.");return;} generation++; successful.clear(); exportUri=null; exportName="DILEKCI_BASARILI_"+new java.text.SimpleDateFormat("yyyyMMdd_HHmmss_SSS",Locale.US).format(new Date())+".m3u"; test(new ArrayList<>(queue.keySet()),0,0,generation); });
         Button stop=new Button(this); stop.setText("TARAMAYI DURDUR"); layout.addView(stop); stop.setOnClickListener(v -> {generation++; preview.stopPlayback(); status.setText("Tarama durduruldu.");});
         ScrollView scroll=new ScrollView(this); scroll.addView(layout);
         LinearLayout root=new LinearLayout(this); root.setOrientation(LinearLayout.HORIZONTAL); root.setBackgroundColor(Color.rgb(15,23,42));
@@ -132,19 +176,27 @@ public class MainActivity extends Activity {
         if(request!=61 || result!=RESULT_OK || data==null || data.getData()==null) return;
         Uri uri=data.getData();
         new Thread(() -> { try(InputStream in=getContentResolver().openInputStream(uri); ByteArrayOutputStream out=new ByteArrayOutputStream()) {
-            byte[] b=new byte[8192]; int n; while((n=in.read(b))!=-1){if(out.size()+n>5*1024*1024)throw new IOException();out.write(b,0,n);}
-            String text=new String(out.toByteArray(),StandardCharsets.UTF_8); LinkedHashMap<String,String> found=new LinkedHashMap<>(); String name="Kanal";
-            if(text.contains("#EXT-X-"))throw new IOException();
-            for(String raw:text.split("\\r?\\n")){String line=raw.trim(); if(line.startsWith("#EXTINF:")){int comma=line.indexOf(',');name=comma<0?"Kanal":line.substring(comma+1);}else if(line.startsWith("https://")){found.putIfAbsent(line,name);name="Kanal";}}
+            byte[] bytes=bounded(in,16*1024*1024); LinkedHashMap<String,String> found=new LinkedHashMap<>();
+            if(bytes.length>=4 && bytes[0]==80 && bytes[1]==75){
+                try(java.util.zip.ZipInputStream zip=new java.util.zip.ZipInputStream(new ByteArrayInputStream(bytes))){
+                    java.util.zip.ZipEntry entry;int entries=0,total=0;
+                    while((entry=zip.getNextEntry())!=null){if(++entries>1000)throw new IOException();
+                        byte[] content=bounded(zip,16*1024*1024-total);total+=content.length;
+                        String filename=entry.getName().toLowerCase(Locale.ROOT);
+                        if(!entry.isDirectory()&&(filename.endsWith(".m3u")||filename.endsWith(".m3u8")||filename.endsWith(".txt")))parseLocal(content,found);
+                        zip.closeEntry();
+                    }
+                }
+            }else parseLocal(bytes,found);
             if(found.isEmpty())throw new IOException(); runOnUiThread(()->{generation++;preview.stopPlayback();queue.clear();queue.putAll(found);status.setText("Yüklenen: "+queue.size());});
-        }catch(Exception e){runOnUiThread(()->status.setText("Dosya okunamadı. HTTPS M3U/TXT gerekli."));}}).start();
+        }catch(Exception e){runOnUiThread(()->status.setText("Dosya okunamadı. HTTPS M3U/TXT veya ZIP gerekli."));}}).start();
     }
     private void test(ArrayList<String> urls,int index,int passed,int token){
         if(token!=generation || isFinishing())return;
         if(index>=urls.size()){preview.stopPlayback();status.setText("Bitti. Başarılı: "+passed+" Başarısız: "+(index-passed));return;}
         String url=urls.get(index); String name=queue.get(url); final boolean[] done={false}; final boolean[] ready={false}; final boolean[] buffering={false}; final int[] last={-1}; final int[] ticks={0};
         status.setText("Test: "+name+" | "+(index+1)+"/"+urls.size()+" | Başarılı: "+passed+" | Başarısız: "+(index-passed));
-        java.util.function.Consumer<Boolean> finish=ok->{if(done[0]||token!=generation)return;done[0]=true;boolean saved=ok; if(ok){try(FileOutputStream f=openFileOutput("kalite_testi.m3u",MODE_APPEND)){if(f.getChannel().size()==0)f.write("#EXTM3U\n".getBytes(StandardCharsets.UTF_8));f.write(("#EXTINF:-1,"+name.replace('\n',' ')+"\n"+url+"\n").getBytes(StandardCharsets.UTF_8));}catch(Exception e){saved=false;}} preview.stopPlayback(); final int next=passed+(saved?1:0);timer.post(()->test(urls,index+1,next,token));};
+        java.util.function.Consumer<Boolean> finish=ok->{if(done[0]||token!=generation)return;done[0]=true;boolean saved=ok; if(ok){try{saveSuccessful(url,name);}catch(Exception e){successful.remove(url);saved=false;}} preview.stopPlayback(); final int next=passed+(saved?1:0);timer.post(()->test(urls,index+1,next,token));};
         preview.setOnErrorListener((mp,w,e)->{finish.accept(false);return true;});
         preview.setOnCompletionListener(mp->finish.accept(false));
         preview.setOnInfoListener((mp,w,e)->{if(w==MediaPlayer.MEDIA_INFO_BUFFERING_START)buffering[0]=true;return false;});
@@ -195,9 +247,9 @@ public class MainActivity extends Activity {
             if(country.isEmpty() && !terms.isEmpty() && !normalize(name+" "+city).contains(terms)) continue;
             if(!website.startsWith("https://")) continue;
             count++;
-            if(count<=100) result.append(count).append(". ").append(name).append(" — ").append(ch.optString("country")).append("\n").append(website).append("\n");
+            result.append(count).append(". ").append(name).append(" — ").append(ch.optString("country")).append("\n").append(website).append("\n");
         }
-        return "Bulunan katalog kaydı: "+count+"\nİlk 100 kayıt gösterilir. Bunlar yayıncı sitesi adaylarıdır; yayın izni ve M3U adresi doğrulanmadı.\n\n"+result;
+        return "Bulunan katalog kaydı: "+count+"\nTüm eşleşen kayıtlar gösterilir. Bunlar yayıncı sitesi adaylarıdır; yayın izni ve M3U adresi doğrulanmadı.\n\n"+result;
     }
     private TextView addText(LinearLayout parent,String text,int size){TextView view=new TextView(this);view.setText(text);view.setTextSize(size);view.setTextColor(Color.WHITE);parent.addView(view);return view;}
 }
