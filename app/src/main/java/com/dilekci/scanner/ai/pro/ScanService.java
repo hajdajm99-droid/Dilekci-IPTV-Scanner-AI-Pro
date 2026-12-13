@@ -22,7 +22,8 @@ public class ScanService extends Service {
     private final LinkedHashMap<String,String> passed=new LinkedHashMap<>();
     private ArrayList<String> urls;
     private MediaPlayer player;
-    private int index, token;
+    private int index, token, failed, lowQuality, stalled, timedOut, saveErrors;
+    private String counters(){return " | Başarılı: "+passed.size()+" | Hata: "+failed+" | Düşük kalite: "+lowQuality+" | Takılan: "+stalled+" | Zaman aşımı: "+timedOut+" | Kayıt hatası: "+saveErrors;}
     private Uri exportUri;
     private String exportName;
     public static void setPreview(Surface s){
@@ -40,33 +41,53 @@ public class ScanService extends Service {
     }
     private void update(String s){status=s;getSystemService(NotificationManager.class).notify(71,notification());}
     @Override public int onStartCommand(Intent intent,int flags,int id){
-        if(intent==null||STOP.equals(intent.getAction())){end("Tarama durduruldu.");return START_NOT_STICKY;}
+        if(intent==null||STOP.equals(intent.getAction())){end("Tarama durduruldu."+counters());return START_NOT_STICKY;}
         if(!START.equals(intent.getAction()))return START_NOT_STICKY;
         release();handler.removeCallbacksAndMessages(null);token++;running=true;status="Liste hazırlanıyor";startForeground(71,notification());
-        queue.clear();passed.clear();index=0;exportUri=null;exportName="DILEKCI_BASARILI_"+System.currentTimeMillis()+".m3u";
+        queue.clear();passed.clear();index=0;failed=lowQuality=stalled=timedOut=saveErrors=0;exportUri=null;exportName="DILEKCI_BASARILI_"+System.currentTimeMillis()+".m3u";
         try(BufferedReader r=new BufferedReader(new InputStreamReader(openFileInput("scan_queue.m3u"),StandardCharsets.UTF_8))){String line,name="Kanal";while((line=r.readLine())!=null){if(line.startsWith("#EXTINF:")){int c=line.indexOf(',');name=c>=0?line.substring(c+1):"Kanal";}else if(line.startsWith("https://")||line.startsWith("http://")){queue.putIfAbsent(line,name);name="Kanal";}}}catch(Exception e){end("Liste okunamadı");return START_NOT_STICKY;}
         urls=new ArrayList<>(queue.keySet());next();return START_NOT_STICKY;
     }
     private void next(){
         release();handler.removeCallbacksAndMessages(null);
         if(!running)return;
-        if(index>=urls.size()){end("Bitti. Başarılı: "+passed.size()+" / "+urls.size());return;}
-        final int t=++token;String url=urls.get(index);update("Test: "+queue.get(url)+" | "+(index+1)+"/"+urls.size()+" | Başarılı: "+passed.size());
+        if(index>=urls.size()){end("Bitti: "+index+"/"+urls.size()+counters());return;}
+        final int t=++token;String url=urls.get(index);update("Test: "+queue.get(url)+" | "+(index+1)+"/"+urls.size()+counters());
         try{player=new MediaPlayer();player.setDataSource(this,Uri.parse(url));player.setVolume(0,0);player.setWakeMode(this,PowerManager.PARTIAL_WAKE_LOCK);if(surface!=null&&surface.isValid())player.setSurface(surface);
             player.setOnErrorListener((p,w,e)->{finish(t,false);return true;});player.setOnCompletionListener(p->finish(t,false));
-            player.setOnPreparedListener(p->{if(t!=token)return;try{if(p.getVideoHeight()<720){finish(t,false);return;}p.start();sample(t,0,-1);}catch(Exception e){finish(t,false);}});
-            player.prepareAsync();handler.postDelayed(()->finish(t,false),50000);
+            player.setOnPreparedListener(p->{if(t!=token)return;try{p.start();sample(t,0,-1,0);}catch(Exception e){finish(t,false);}});
+            player.prepareAsync();handler.postDelayed(()->{if(t==token&&running){timedOut++;finish(t,false);}},60000);
         }catch(Exception e){finish(t,false);}
     }
-    private void sample(int t,int count,int last){handler.postDelayed(()->{if(t!=token||player==null)return;try{int pos=player.getCurrentPosition();if(!player.isPlaying()||(last>=0&&pos<=last)){finish(t,false);return;}if(count>=14)finish(t,true);else sample(t,count+1,pos);}catch(Exception e){finish(t,false);}},2000);}
-    private void finish(int t,boolean ok){if(t!=token||!running)return;token++;if(ok){String u=urls.get(index);passed.put(u,queue.get(u));try{save();}catch(Exception e){passed.remove(u);}}index++;handler.post(this::next);}
+    private void sample(int t,int count,int last,int misses){
+        handler.postDelayed(()->{
+            if(t!=token||!running||player==null)return;
+            try{
+                int pos=player.getCurrentPosition();
+                boolean moving=player.isPlaying()&&(last<0||pos>last);
+                int bad=moving?0:misses+1;
+                if(bad>=3){stalled++;finish(t,false);return;}
+                int height=player.getVideoHeight();
+                if(count>=3&&height>0&&height<720){lowQuality++;finish(t,false);return;}
+                if(count>=14&&moving&&height>=720){finish(t,true);return;}
+                sample(t,moving?count+1:0,pos,bad);
+            }catch(Exception e){finish(t,false);}
+        },2000);
+    }
+    private void finish(int t,boolean ok){
+        if(t!=token||!running)return;
+        token++;
+        if(ok){String u=urls.get(index);passed.put(u,queue.get(u));try{save();}catch(Exception e){saveErrors++;}}
+        else failed++;
+        index++;handler.post(this::next);
+    }
     private void save()throws IOException{
         StringBuilder b=new StringBuilder("#EXTM3U\n");for(Map.Entry<String,String> e:passed.entrySet())b.append("#EXTINF:-1,").append(e.getValue().replace('\n',' ').replace('\r',' ')).append('\n').append(e.getKey()).append('\n');
         byte[] bytes=b.toString().getBytes(StandardCharsets.UTF_8);
         if(Build.VERSION.SDK_INT>=29){if(exportUri==null){ContentValues v=new ContentValues();v.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,exportName);v.put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"audio/x-mpegurl");v.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,Environment.DIRECTORY_DOWNLOADS);exportUri=getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,v);}if(exportUri==null)throw new IOException();try(OutputStream o=getContentResolver().openOutputStream(exportUri,"wt")){if(o==null)throw new IOException();o.write(bytes);}}
         else try(FileOutputStream o=openFileOutput(exportName,MODE_PRIVATE)){o.write(bytes);}
     }
-    private void release(){if(player!=null){player.release();player=null;}}
+    private void release(){if(player!=null){MediaPlayer old=player;player=null;try{old.release();}catch(Exception ignored){}}}
     private void end(String s){running=false;token++;handler.removeCallbacksAndMessages(null);release();status=s;stopForeground(true);stopSelf();}
     @Override public void onDestroy(){running=false;token++;handler.removeCallbacksAndMessages(null);release();instance=null;super.onDestroy();}
     @Override public IBinder onBind(Intent i){return null;}
