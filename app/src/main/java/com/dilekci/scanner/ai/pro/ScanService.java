@@ -43,6 +43,7 @@ public class ScanService extends Service {
     @Override public int onStartCommand(Intent intent,int flags,int id){
         if(intent==null||STOP.equals(intent.getAction())){end("Tarama durduruldu."+counters());return START_NOT_STICKY;}
         if(!START.equals(intent.getAction()))return START_NOT_STICKY;
+        if(running)return START_NOT_STICKY;
         release();handler.removeCallbacksAndMessages(null);token++;running=true;status="Liste hazırlanıyor";startForeground(71,notification());
         queue.clear();passed.clear();index=0;failed=lowQuality=stalled=timedOut=saveErrors=0;exportUri=null;exportName="DILEKCI_BASARILI_"+System.currentTimeMillis()+".m3u";
         try(BufferedReader r=new BufferedReader(new InputStreamReader(openFileInput("scan_queue.m3u"),StandardCharsets.UTF_8))){String line,name="Kanal";while((line=r.readLine())!=null){if(line.startsWith("#EXTINF:")){int c=line.indexOf(',');name=c>=0?line.substring(c+1):"Kanal";}else if(line.startsWith("https://")||line.startsWith("http://")){queue.putIfAbsent(line,name);name="Kanal";}}}catch(Exception e){end("Liste okunamadı");return START_NOT_STICKY;}
@@ -88,7 +89,7 @@ public class ScanService extends Service {
         else try(FileOutputStream o=openFileOutput(exportName,MODE_PRIVATE)){o.write(bytes);}
     }
     private void release(){if(player!=null){MediaPlayer old=player;player=null;try{old.release();}catch(Exception ignored){}}}
-    private void end(String s){running=false;token++;handler.removeCallbacksAndMessages(null);release();status=s;stopForeground(true);stopSelf();}
-    @Override public void onDestroy(){running=false;token++;handler.removeCallbacksAndMessages(null);release();instance=null;super.onDestroy();}
+    private void end(String s){running=false;token++;handler.removeCallbacksAndMessages(null);release();queue.clear();passed.clear();urls=null;status=s;stopForeground(true);stopSelf();}
+    @Override public void onDestroy(){running=false;token++;handler.removeCallbacksAndMessages(null);release();queue.clear();passed.clear();urls=null;instance=null;super.onDestroy();}
     @Override public IBinder onBind(Intent i){return null;}
 }
