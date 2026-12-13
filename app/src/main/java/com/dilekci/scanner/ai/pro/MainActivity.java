@@ -43,7 +43,7 @@ public class MainActivity extends Activity {
         layout.setPadding(dp(8),dp(6),dp(8),dp(6));
         layout.setBackgroundColor(Color.rgb(15,23,42));
         addText(layout,"DİLEKÇİ IPTV SCANNER AI PRO",16);
-        addText(layout,"V7.4 - Ülke klasörleri",12);
+        addText(layout,"V7.5 - Kalıcı klasörler",12);
         EditText command = new EditText(this);
         command.setSingleLine(true);
         command.setTextColor(Color.WHITE);
@@ -81,11 +81,11 @@ public class MainActivity extends Activity {
         search.setOnClickListener(v -> {
             String query = command.getText().toString().trim();
             search.setEnabled(false); download.setEnabled(false);
-            folders.removeAllViews(); result.setText("Güncel kanal kataloğu araştırılıyor...");
+            result.setText("Güncel kanal kataloğu araştırılıyor...");
             new Thread(() -> {
                 try {
-                    Map<String,List<String>> output = discover(query);
-                    runOnUiThread(() -> { showFolders(output); search.setEnabled(true); download.setEnabled(true); });
+                    LinkedHashMap<String,String> output = discoverStreams(query);
+                    runOnUiThread(() -> { addFolder("Dünya: "+query,output); search.setEnabled(true); download.setEnabled(true); });
                 } catch(Exception e) {
                     runOnUiThread(() -> { result.setText("Katalog okunamadı. İnternet bağlantısını kontrol edin."); search.setEnabled(true); download.setEnabled(true); });
                 }
@@ -94,7 +94,7 @@ public class MainActivity extends Activity {
         download.setOnClickListener(v -> {
             String input = address.getText().toString().trim();
             download.setEnabled(false); search.setEnabled(false);
-            folders.removeAllViews(); result.setText("Liste indiriliyor...");
+            result.setText("Liste indiriliyor...");
             new Thread(() -> {
                 try {
                     URL url = new URL(input);
@@ -139,23 +139,25 @@ public class MainActivity extends Activity {
                     StringBuilder display=new StringBuilder("Bulunan benzersiz kanal: "+channels.size()+"\nListe uygulama içine kaydedildi.\nYayınlar henüz test edilmedi.\n\n");
                     int i=0;
                     for(String title:channels.values()) { display.append(++i).append(". ").append(title).append('\n'); }
-                    runOnUiThread(()->{queue.clear(); queue.putAll(channels); result.setText(display.toString());download.setEnabled(true);search.setEnabled(true);startScan();});
+                    runOnUiThread(()->{addFolder("M3U / Xtream",channels);download.setEnabled(true);search.setEnabled(true);});
                 } catch(Exception e) { runOnUiThread(()->{result.setText("Liste indirilemedi veya okunamadı. HTTPS adresini ve liste biçimini kontrol edin.");download.setEnabled(true);search.setEnabled(true);}); }
             }).start();
         });
         Button local = new Button(this); local.setText("DOSYADAN YÜKLE (M3U / M3U8 / TXT / ZIP)"); addFixedButton(layout,local);
         local.setOnClickListener(v -> { Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT); pick.setType("*/*"); pick.addCategory(Intent.CATEGORY_OPENABLE); startActivityForResult(pick,61); });
         Button scan=new Button(this); scan.setText("KALİTE TESTİNİ BAŞLAT"); addFixedButton(layout,scan);
-        scan.setOnClickListener(v -> startScan());
+        scan.setOnClickListener(v -> new android.app.AlertDialog.Builder(this).setTitle("Yayın izni").setMessage("Yalnızca erişim ve test izniniz olan yayınları tarayın. Katalog kaydı tek başına izin kanıtı değildir.").setNegativeButton("İptal",null).setPositiveButton("Başlat",(d,w)->startScan()).show());
         Button stop=new Button(this); stop.setText("TARAMAYI DURDUR"); addFixedButton(layout,stop); stop.setOnClickListener(v -> {stopScan();});
-        addText(layout,"KANAL LİSTESİ",14);
+        Button merge=new Button(this); merge.setText("SEÇİLENLERİ BİRLEŞTİR"); addFixedButton(layout,merge); merge.setOnClickListener(v->mergeFolders());
+        Button delete=new Button(this); delete.setText("SEÇİLENLERİ SİL"); addFixedButton(layout,delete); delete.setOnClickListener(v->deleteFolders());
+        addText(layout,"KANAL KLASÖRLERİ",14);
         ScrollView scroll=new ScrollView(this); scroll.setFillViewport(true); scroll.setFocusable(true); LinearLayout contents=new LinearLayout(this); contents.setOrientation(LinearLayout.VERTICAL); contents.addView(result); folders=new LinearLayout(this); folders.setOrientation(LinearLayout.VERTICAL); contents.addView(folders); scroll.addView(contents,new ScrollView.LayoutParams(-1,-2)); folderScroll=scroll;
         layout.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
         LinearLayout root=new LinearLayout(this); root.setOrientation(LinearLayout.HORIZONTAL); root.setBackgroundColor(Color.rgb(15,23,42));
         root.addView(layout,new LinearLayout.LayoutParams(0,-1, 4));
         LinearLayout right=new LinearLayout(this); right.setOrientation(LinearLayout.VERTICAL); right.setPadding(12,20,12,12);
         addText(right,"CANLI TV ÖNİZLEME",20); preview=new android.view.SurfaceView(this); preview.getHolder().addCallback(new android.view.SurfaceHolder.Callback(){ public void surfaceCreated(android.view.SurfaceHolder h){if(visible)ScanService.setPreview(h.getSurface());} public void surfaceChanged(android.view.SurfaceHolder h,int f,int w,int z){if(visible)ScanService.setPreview(h.getSurface());} public void surfaceDestroyed(android.view.SurfaceHolder h){ScanService.setPreview(null);} }); right.addView(preview,new LinearLayout.LayoutParams(-1,0,1)); status=addText(right,"Tarama bekleniyor",18);
-        root.addView(right,new LinearLayout.LayoutParams(0,-1,6)); setContentView(root); command.requestFocus();
+        root.addView(right,new LinearLayout.LayoutParams(0,-1,6)); setContentView(root); loadFolders(); renderFolders(); command.requestFocus();
     }
 
     @Override protected void onActivityResult(int request,int result,Intent data) {
@@ -175,10 +177,12 @@ public class MainActivity extends Activity {
                     }
                 }
             }else parseLocal(bytes,found);
-            if(found.isEmpty())throw new IOException(); runOnUiThread(()->{queue.clear();queue.putAll(found);StringBuilder list=new StringBuilder("Yüklenen: "+queue.size()+"\n\n");int n=0;for(String name:queue.values())list.append(++n).append(". ").append(name).append('\n');folders.removeAllViews();this.result.setText(list.toString());startScan();});
+            if(found.isEmpty())throw new IOException(); runOnUiThread(()->{addFolder("Yerel dosya",found);});
         }catch(Exception e){runOnUiThread(()->status.setText("Dosya okunamadı. HTTPS M3U/TXT veya ZIP gerekli."));}}).start();
     }
     private void startScan(){
+        if(ScanService.running){result.setText("Önce mevcut taramayı durdurun.");return;}
+        queue.clear(); for(String id:selected) if(saved.containsKey(id)) queue.putAll(saved.get(id));
         if(queue.isEmpty()){status.setText("Önce yayın listesi yükleyin.");return;}
         if(!visible){status.setText("Taramayı başlatmak için uygulamayı açın.");return;}
         try (BufferedWriter out=new BufferedWriter(new OutputStreamWriter(openFileOutput("scan_queue.m3u",MODE_PRIVATE),StandardCharsets.UTF_8))){
@@ -221,49 +225,49 @@ public class MainActivity extends Activity {
             }
         } finally { c.disconnect(); }
     }
-    private Map<String,List<String>> discover(String query) throws Exception {
-        String q=normalize(query); String country="";
-        int longest=0;
-        for(String code:Locale.getISOCountries()) {
-            Locale loc=new Locale("",code);
-            for(String name:new String[]{loc.getDisplayCountry(new Locale("tr","TR")),loc.getDisplayCountry(Locale.ENGLISH)}) {
-                String key=normalize(name);
-                if(key.length()>longest && q.contains(key)) { country=code; longest=key.length(); }
-            }
-        }
-        JSONArray channels=catalog("channels");
-        String terms=q.replaceAll("\\b(bana|bul|ara|m3u|iptv|tv|kanal|kanallari|kanallarini|yerel|canli|dunya|tum|liste|listesi)\\b", " ").trim();
-        Map<String,List<String>> groups=new TreeMap<>(java.text.Collator.getInstance(new Locale("tr","TR")));
-        for(int i=0;i<channels.length();i++) {
-            JSONObject ch=channels.optJSONObject(i); if(ch==null || ch.optBoolean("is_nsfw",true)) continue;
-            if(!ch.isNull("closed")) continue;
-            String name=ch.optString("name"), website=ch.optString("website"), city=ch.optString("city");
-            if(!country.isEmpty() && !country.equals(ch.optString("country"))) continue;
-            if(country.isEmpty() && !terms.isEmpty() && !normalize(name+" "+city).contains(terms)) continue;
-            if(!website.startsWith("https://")) continue;
-            String code=ch.optString("country");
-            String label=new Locale("",code).getDisplayCountry(new Locale("tr","TR"));
-            if(label.isEmpty())label="Diğer";
-            if(!groups.containsKey(label))groups.put(label,new ArrayList<>()); groups.get(label).add(name+"\n"+website);
-        }
-        return groups;
+    private final LinkedHashMap<String,LinkedHashMap<String,String>> saved=new LinkedHashMap<>();
+    private final LinkedHashSet<String> selected=new LinkedHashSet<>();
+    private boolean storageOK=true;
+    private void loadFolders(){
+        File f=new File(getFilesDir(),"folders75.json"); if(!f.exists())return;
+        try(FileInputStream in=new FileInputStream(f)){
+            JSONObject obj=new JSONObject(new String(bounded(in,64*1024*1024),StandardCharsets.UTF_8));
+            Iterator<String> keys=obj.keys(); while(keys.hasNext()) {String id=keys.next(); JSONObject entries=obj.getJSONObject(id); LinkedHashMap<String,String> map=new LinkedHashMap<>(); Iterator<String> urls=entries.keys(); while(urls.hasNext()){String u=urls.next();map.put(u,entries.getString(u));} saved.put(id,map);}
+        }catch(Exception e){storageOK=false; result.setText("Klasör dosyası okunamadı; üzerine yazılmayacak.");}
     }
-    private void showFolders(Map<String,List<String>> groups){
-        folders.removeAllViews();
-        int total=0; for(List<String> entries:groups.values())total+=entries.size();
-        result.setText("Ülke klasörleri: "+groups.size()+" / Katalog kaydı: "+total+"\nBunlar yayıncı sitesi kayıtlarıdır, taranabilir yayın listesi değildir.");
-        for(Map.Entry<String,List<String>> e:groups.entrySet()){
-            Button b=new Button(this); b.setAllCaps(false); b.setText("📁 "+e.getKey()+" ("+e.getValue().size()+")");
-            addFixedButton(folders,b); b.setOnClickListener(v->showCountry(groups,e.getKey()));
-        }
-        folderScroll.scrollTo(0,0);
+    private boolean persist(){
+        if(!storageOK)return false;
+        android.util.AtomicFile file=new android.util.AtomicFile(new File(getFilesDir(),"folders75.json")); FileOutputStream out=null;
+        try{JSONObject obj=new JSONObject(); for(String id:saved.keySet())obj.put(id,new JSONObject(saved.get(id))); byte[] bytes=obj.toString().getBytes(StandardCharsets.UTF_8); if(bytes.length>64*1024*1024)throw new IOException(); out=file.startWrite();out.write(bytes);file.finishWrite(out);return true;}catch(Exception e){if(out!=null)file.failWrite(out);return false;}
     }
-    private void showCountry(Map<String,List<String>> groups,String country){
-        folders.removeAllViews(); result.setText(country+" — yayıncı sitesi kayıtları");
-        Button back=new Button(this); back.setText("ÜLKELERE DÖN"); addFixedButton(folders,back); back.setOnClickListener(v->showFolders(groups));
-        StringBuilder names=new StringBuilder(); int n=0;
-        for(String entry:groups.get(country))names.append(++n).append(". ").append(entry).append('\n');
-        addText(folders,names.toString(),14); folderScroll.scrollTo(0,0); back.requestFocus();
+    private void addFolder(String title,LinkedHashMap<String,String> entries){
+        if(entries.isEmpty()){result.setText("Uygun yayın bulunamadı.");return;}
+        String id=title+" - "+new java.text.SimpleDateFormat("dd.MM HH:mm:ss",Locale.ROOT).format(new Date())+" - "+UUID.randomUUID().toString().substring(0,8);
+        saved.put(id,new LinkedHashMap<>(entries)); if(!persist()){saved.remove(id);result.setText("Klasör kaydedilemedi.");return;} selected.clear();selected.add(id);renderFolders();
+    }
+    private void renderFolders(){
+        folders.removeAllViews(); if(!storageOK)return; result.setText("Klasör: "+saved.size()+" | Seçilen: "+selected.size()+"\nTarama elle başlatılır.");
+        for(String id:saved.keySet()){
+            CheckBox cb=new CheckBox(this);cb.setTextColor(Color.WHITE);cb.setText(id+" ("+saved.get(id).size()+")");cb.setChecked(selected.contains(id));folders.addView(cb);cb.setOnCheckedChangeListener((v,checked)->{if(checked)selected.add(id);else selected.remove(id);result.setText("Klasör: "+saved.size()+" | Seçilen: "+selected.size());});
+            Button detail=new Button(this);detail.setText("KANALLARI GÖSTER");addFixedButton(folders,detail);detail.setOnClickListener(v->{StringBuilder names=new StringBuilder();int n=0;for(String name:saved.get(id).values()){if(n>=1000){names.append("…");break;}names.append(++n).append(". ").append(name).append('\n');}new android.app.AlertDialog.Builder(this).setTitle(id).setMessage(names.toString()).setPositiveButton("Kapat",null).show();});
+        }
+    }
+    private void mergeFolders(){
+        if(selected.size()<2){result.setText("En az iki klasör seçin.");return;} LinkedHashMap<String,String> combined=new LinkedHashMap<>();for(String id:selected)if(saved.containsKey(id))combined.putAll(saved.get(id));addFolder("Birleştirilmiş liste",combined);
+    }
+    private void deleteFolders(){
+        if(selected.isEmpty())return; final Set<String> ids=new LinkedHashSet<>(selected);
+        new android.app.AlertDialog.Builder(this).setTitle("Seçilen klasörler silinsin mi?").setMessage("Dışa aktarılan M3U dosyaları silinmez.").setNegativeButton("İptal",null).setPositiveButton("Sil",(d,w)->{LinkedHashMap<String,LinkedHashMap<String,String>> backup=new LinkedHashMap<>(saved);for(String id:ids)saved.remove(id);if(!persist()){saved.clear();saved.putAll(backup);result.setText("Silme kaydedilemedi.");return;}selected.removeAll(ids);renderFolders();}).show();
+    }
+    private LinkedHashMap<String,String> discoverStreams(String query) throws Exception {
+        String q=normalize(query), country="";int longest=0;
+        for(String code:Locale.getISOCountries())for(String name:new String[]{new Locale("",code).getDisplayCountry(new Locale("tr","TR")),new Locale("",code).getDisplayCountry(Locale.ENGLISH)}){String key=normalize(name);if(key.length()>longest&&q.contains(key)){country=code;longest=key.length();}}
+        String terms=q.replaceAll("\\b(bana|bul|ara|m3u|iptv|tv|kanal|kanallari|kanallarini|yerel|canli|dunya|tum|liste|listesi)\\b"," ").trim();
+        JSONArray channels=catalog("channels"), streams=catalog("streams"); Map<String,JSONObject> eligible=new HashMap<>();
+        for(int i=0;i<channels.length();i++){JSONObject ch=channels.optJSONObject(i);if(ch==null||ch.optBoolean("is_nsfw",true)||!ch.isNull("closed"))continue;if(!country.isEmpty()&&!country.equals(ch.optString("country")))continue;if(country.isEmpty()&&!terms.isEmpty()&&!normalize(ch.optString("name")+" "+ch.optString("city")).contains(terms))continue;eligible.put(ch.optString("id"),ch);}
+        LinkedHashMap<String,String> found=new LinkedHashMap<>();
+        for(int i=0;i<streams.length();i++){JSONObject st=streams.optJSONObject(i);if(st==null)continue;JSONObject ch=eligible.get(st.optString("channel"));if(ch==null)continue;String link=st.optString("url");try{URL u=new URL(link), site=new URL(ch.optString("website"));String host=site.getHost().toLowerCase(Locale.ROOT).replaceFirst("^www[.]", "");String h=u.getHost().toLowerCase(Locale.ROOT);if(!"https".equals(u.getProtocol())||u.getUserInfo()!=null||host.isEmpty()||!(h.equals(host)||h.endsWith("."+host)))continue;found.putIfAbsent(link,ch.optString("name"));}catch(Exception ignored){}}
+        return found;
     }
     private int dp(int value){return Math.round(value*getResources().getDisplayMetrics().density);}
     private void addFixedButton(LinearLayout parent,Button button){
