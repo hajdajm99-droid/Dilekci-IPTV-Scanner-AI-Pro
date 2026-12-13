@@ -158,6 +158,43 @@ public class MainActivity extends Activity {
         LinearLayout right=new LinearLayout(this); right.setOrientation(LinearLayout.VERTICAL); right.setPadding(12,20,12,12);
         addText(right,"CANLI TV ÖNİZLEME",20); preview=new android.view.SurfaceView(this); preview.getHolder().addCallback(new android.view.SurfaceHolder.Callback(){ public void surfaceCreated(android.view.SurfaceHolder h){if(visible)ScanService.setPreview(h.getSurface());} public void surfaceChanged(android.view.SurfaceHolder h,int f,int w,int z){if(visible)ScanService.setPreview(h.getSurface());} public void surfaceDestroyed(android.view.SurfaceHolder h){ScanService.setPreview(null);} }); right.addView(preview,new LinearLayout.LayoutParams(-1,0,1)); status=addText(right,"Tarama bekleniyor",18);
         root.addView(right,new LinearLayout.LayoutParams(0,-1,6)); setContentView(root); loadFolders(); renderFolders(); command.requestFocus();
+        if(state==null && !ScanService.running) showStartup(root,command);
+    }
+
+    // V9: independent seven-second startup overlay; existing scanner is unchanged.
+    private void showStartup(android.view.View root, android.view.View focus){
+        android.widget.FrameLayout host=new android.widget.FrameLayout(this);
+        if(root.getParent() instanceof android.view.ViewGroup)((android.view.ViewGroup)root.getParent()).removeView(root);
+        setContentView(host);
+        host.addView(root,new android.widget.FrameLayout.LayoutParams(-1,-1));
+        root.setVisibility(android.view.View.INVISIBLE);
+        android.view.View splash=new android.view.View(this){
+            final android.graphics.Paint p=new android.graphics.Paint(3);
+            final long start=android.os.SystemClock.uptimeMillis();
+            @Override protected void onDraw(android.graphics.Canvas c){
+                super.onDraw(c);
+                float w=getWidth(),h=getHeight(),x=w/2,y=h*.39f,r=Math.min(w,h)*.19f;
+                float t=Math.min(1f,(android.os.SystemClock.uptimeMillis()-start)/7000f);
+                c.drawColor(Color.rgb(8,16,32));
+                p.setStyle(android.graphics.Paint.Style.STROKE);p.setStrokeWidth(dp(2));p.setColor(Color.rgb(40,110,155));
+                c.drawCircle(x,y,r,p);
+                for(int i=-2;i<=2;i++){float k=i*r/3;c.drawOval(x-r,y+k-r*.12f,x+r,y+k+r*.12f,p);}
+                float spin=(float)Math.abs(Math.cos(t*Math.PI*4));
+                c.drawOval(x-r*spin,y-r,x+r*spin,y+r,p);
+                p.setColor(Color.rgb(65,230,220));p.setStrokeWidth(dp(4));
+                c.drawArc(x-r*1.16f,y-r*1.16f,x+r*1.16f,y+r*1.16f,t*1440,100,false,p);
+                p.setStyle(android.graphics.Paint.Style.FILL);p.setTextAlign(android.graphics.Paint.Align.CENTER);
+                p.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);p.setColor(Color.WHITE);p.setTextSize(Math.min(w/19,dp(36)));
+                c.drawText("DİLEKÇİ IPTV SCANNER",x,h*.70f,p);
+                p.setColor(Color.rgb(65,230,220));p.setTextSize(Math.min(w/23,dp(26)));c.drawText("AI PRO",x,h*.77f,p);
+                p.setColor(Color.rgb(35,55,75));c.drawRoundRect(w*.2f,h*.85f,w*.8f,h*.86f,dp(4),dp(4),p);
+                p.setColor(Color.rgb(65,230,220));c.drawRoundRect(w*.2f,h*.85f,w*(.2f+.6f*t),h*.86f,dp(4),dp(4),p);
+                if(t<1f)postInvalidateOnAnimation();
+            }
+        };
+        splash.setFocusableInTouchMode(true);splash.setClickable(true);
+        host.addView(splash,new android.widget.FrameLayout.LayoutParams(-1,-1));splash.requestFocus();
+        timer.postDelayed(()->{if(isFinishing()||isDestroyed())return;host.removeView(splash);root.setVisibility(android.view.View.VISIBLE);focus.requestFocus();},7000);
     }
 
     @Override protected void onActivityResult(int request,int result,Intent data) {
