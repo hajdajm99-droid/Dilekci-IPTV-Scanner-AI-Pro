@@ -48,11 +48,12 @@ public class MainActivity extends Activity {
         command.setSingleLine(true);
         command.setTextColor(Color.WHITE);
         command.setHintTextColor(Color.LTGRAY);
-        command.setHint("Örnek: Kanada kanallarını bul");
+        command.setHint("Ülke adı: Örnek Kanada");
         command.setTextSize(14); layout.addView(command,new LinearLayout.LayoutParams(-1,dp(34)));
         Button search = new Button(this);
         search.setText("DÜNYA KANALLARINI ARA");
         addFixedButton(layout,search);
+        Button countrySearch=new Button(this); countrySearch.setText("ÜLKE BAZLI KANAL ARA"); addFixedButton(layout,countrySearch);
         EditText address = new EditText(this);
         address.setSingleLine(true);
         address.setTextColor(Color.WHITE);
@@ -78,22 +79,16 @@ public class MainActivity extends Activity {
             }).show();
         });
         result = new TextView(this); result.setTextColor(Color.WHITE); result.setTextSize(14); result.setText("Yayın listesi bekleniyor.");
-        search.setOnClickListener(v -> {
-            String query = command.getText().toString().trim();
-            search.setEnabled(false); download.setEnabled(false);
-            result.setText("Katalog ve yayıncıların resmi siteleri araştırılıyor...");
-            new Thread(() -> {
-                try {
-                    LinkedHashMap<String,String> output = discoverStreams(query);
-                    runOnUiThread(() -> { addFolder("Dünya: "+query,output); search.setEnabled(true); download.setEnabled(true); });
-                } catch(Exception e) {
-                    runOnUiThread(() -> { result.setText("Katalog okunamadı. İnternet bağlantısını kontrol edin."); search.setEnabled(true); download.setEnabled(true); });
-                }
-            }).start();
+        search.setOnClickListener(v -> runDiscovery("", "world", "Dünya", search,countrySearch,download));
+        countrySearch.setOnClickListener(v -> {
+            String code=findCountry(command.getText().toString());
+            if(code.isEmpty()){result.setText("Geçerli bir ülke adı yazın.");return;}
+            runDiscovery(code,"country_"+code,"Ülke: "+new Locale("",code).getDisplayCountry(new Locale("tr","TR")),search,countrySearch,download);
         });
+
         download.setOnClickListener(v -> {
             String input = address.getText().toString().trim();
-            download.setEnabled(false); search.setEnabled(false);
+            download.setEnabled(false); search.setEnabled(false); countrySearch.setEnabled(false);
             result.setText("Liste indiriliyor...");
             new Thread(() -> {
                 try {
@@ -139,8 +134,8 @@ public class MainActivity extends Activity {
                     StringBuilder display=new StringBuilder("Bulunan benzersiz kanal: "+channels.size()+"\nListe uygulama içine kaydedildi.\nYayınlar henüz test edilmedi.\n\n");
                     int i=0;
                     for(String title:channels.values()) { display.append(++i).append(". ").append(title).append('\n'); }
-                    runOnUiThread(()->{addFolder("M3U / Xtream",channels);download.setEnabled(true);search.setEnabled(true);});
-                } catch(Exception e) { runOnUiThread(()->{result.setText("Liste indirilemedi veya okunamadı. HTTPS adresini ve liste biçimini kontrol edin.");download.setEnabled(true);search.setEnabled(true);}); }
+                    runOnUiThread(()->{addFolder("M3U / Xtream",channels);download.setEnabled(true);search.setEnabled(true);countrySearch.setEnabled(true);});
+                } catch(Exception e) { runOnUiThread(()->{result.setText("Liste indirilemedi veya okunamadı. HTTPS adresini ve liste biçimini kontrol edin.");download.setEnabled(true);search.setEnabled(true);countrySearch.setEnabled(true);}); }
             }).start();
         });
         Button local = new Button(this); local.setText("DOSYADAN YÜKLE (M3U / M3U8 / TXT / ZIP / RAR)"); addFixedButton(layout,local);
@@ -344,12 +339,39 @@ public class MainActivity extends Activity {
         if(selected.isEmpty())return; final Set<String> ids=new LinkedHashSet<>(selected);
         new android.app.AlertDialog.Builder(this).setTitle("Seçilen klasörler silinsin mi?").setMessage("Dışa aktarılan M3U dosyaları silinmez.").setNegativeButton("İptal",null).setPositiveButton("Sil",(d,w)->{LinkedHashMap<String,LinkedHashMap<String,String>> backup=new LinkedHashMap<>(saved);for(String id:ids)saved.remove(id);if(!persist()){saved.clear();saved.putAll(backup);result.setText("Silme kaydedilemedi.");return;}selected.removeAll(ids);renderFolders();}).show();
     }
-    private LinkedHashMap<String,String> discoverStreams(String query) throws Exception {
+    private String findCountry(String query){
         String q=normalize(query), country="";int longest=0;
         for(String code:Locale.getISOCountries())for(String name:new String[]{new Locale("",code).getDisplayCountry(new Locale("tr","TR")),new Locale("",code).getDisplayCountry(Locale.ENGLISH)}){String key=normalize(name);if(key.length()>longest&&(" "+q.replaceAll("[^\\p{L}\\p{N}]+"," ")+" ").contains(" "+key+" ")){country=code;longest=key.length();}}
-        String terms=q.replaceAll("\\b(bana|bul|ara|m3u|iptv|tv|kanal|kanallar|kanallari|kanallarini|kanallarindan|yerel|canli|dunya|tum|liste|listesi)\\b"," ").trim();
+        return country;
+    }
+    private void runDiscovery(String code,String scope,String title,Button world,Button country,Button download){
+        world.setEnabled(false);country.setEnabled(false);download.setEnabled(false);
+        result.setText(title+" - yeni yayınlar araştırılıyor...");
+        new Thread(()->{
+            try{
+                LinkedHashMap<String,String> output=discoverStreams(code);
+                runOnUiThread(()->{
+                    if(isDestroyed()||isFinishing())return;
+                    try{
+                        android.content.SharedPreferences prefs=getSharedPreferences("discovery_history_v9",MODE_PRIVATE);
+                        Set<String> seen=new HashSet<>(prefs.getStringSet(scope,Collections.emptySet()));
+                        for(String id:saved.keySet())if(id.startsWith(title+" - "))seen.addAll(saved.get(id).keySet());
+                        output.keySet().removeAll(seen);
+                        if(output.isEmpty()){result.setText("Yeni kanal bulunamadı. Eski listeler korundu.");return;}
+                        int before=saved.size();addFolder(title,output);
+                        if(saved.size()>before){
+                            seen.addAll(output.keySet());
+                            boolean stored=prefs.edit().putStringSet(scope,seen).commit();
+                            result.setText("Yeni bağlantı: "+output.size()+" | Henüz test edilmedi."+(stored?"":" | Arama geçmişi kaydedilemedi."));
+                        }
+                    }finally{world.setEnabled(true);country.setEnabled(true);download.setEnabled(true);}
+                });
+            }catch(Exception e){runOnUiThread(()->{result.setText("Arama tamamlanamadı. İnternet bağlantısını kontrol edin.");world.setEnabled(true);country.setEnabled(true);download.setEnabled(true);});}
+        }).start();
+    }
+    private LinkedHashMap<String,String> discoverStreams(String country) throws Exception {
         JSONArray channels=catalog("channels"), streams=catalog("streams"); Map<String,JSONObject> eligible=new LinkedHashMap<>();
-        for(int i=0;i<channels.length();i++){JSONObject ch=channels.optJSONObject(i);if(ch==null||ch.optBoolean("is_nsfw",true)||!ch.isNull("closed"))continue;if(!country.isEmpty()&&!country.equals(ch.optString("country")))continue;if(country.isEmpty()&&!terms.isEmpty()&&!normalize(ch.optString("name")+" "+ch.optString("city")).contains(terms))continue;eligible.put(ch.optString("id"),ch);}
+        for(int i=0;i<channels.length();i++){JSONObject ch=channels.optJSONObject(i);if(ch==null||ch.optBoolean("is_nsfw",true)||!ch.isNull("closed"))continue;if(!country.isEmpty()&&!country.equals(ch.optString("country")))continue;eligible.put(ch.optString("id"),ch);}
         LinkedHashMap<String,String> found=new LinkedHashMap<>();
         for(int i=0;i<streams.length();i++){JSONObject st=streams.optJSONObject(i);if(st==null)continue;JSONObject ch=eligible.get(st.optString("channel"));if(ch==null)continue;String link=st.optString("url");try{URL u=new URL(link), site=new URL(ch.optString("website"));String host=site.getHost().toLowerCase(Locale.ROOT).replaceFirst("^www[.]", "");String h=u.getHost().toLowerCase(Locale.ROOT);if(!"https".equals(u.getProtocol())||u.getUserInfo()!=null||host.isEmpty()||!(h.equals(host)||h.endsWith("."+host)))continue;found.putIfAbsent(link,ch.optString("name"));}catch(Exception ignored){}}
         // Independent discovery from public broadcaster pages, without guessing stream URLs.
