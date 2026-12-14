@@ -144,7 +144,7 @@ public class MainActivity extends Activity {
             }).start();
         });
         Button local = new Button(this); local.setText("DOSYADAN YÜKLE (M3U / M3U8 / TXT / ZIP / RAR)"); addFixedButton(layout,local);
-        local.setOnClickListener(v -> { Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT); pick.setType("*/*"); pick.addCategory(Intent.CATEGORY_OPENABLE); startActivityForResult(pick,61); });
+        local.setOnClickListener(v -> { Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT); pick.setType("*/*"); pick.addCategory(Intent.CATEGORY_OPENABLE); pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true); startActivityForResult(pick,61); });
         Button scan=new Button(this); scan.setText("KALİTE TESTİNİ BAŞLAT"); addFixedButton(layout,scan);
         scan.setOnClickListener(v -> new android.app.AlertDialog.Builder(this).setTitle("Yayın izni").setMessage("Yalnızca erişim ve test izniniz olan yayınları tarayın. Katalog kaydı tek başına izin kanıtı değildir.").setNegativeButton("İptal",null).setPositiveButton("Başlat",(d,w)->startScan()).show());
         Button stop=new Button(this); stop.setText("TARAMAYI DURDUR"); addFixedButton(layout,stop); stop.setOnClickListener(v -> {stopScan();});
@@ -199,9 +199,35 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
-        if(request!=61 || result!=RESULT_OK || data==null || data.getData()==null) return;
-        Uri uri=data.getData();
-        new Thread(() -> { try(InputStream in=getContentResolver().openInputStream(uri); ByteArrayOutputStream out=new ByteArrayOutputStream()) {
+        if(request!=61 || result!=RESULT_OK || data==null) return;
+        LinkedHashSet<Uri> uris=new LinkedHashSet<>();
+        if(data.getData()!=null)uris.add(data.getData());
+        android.content.ClipData clip=data.getClipData();
+        if(clip!=null)for(int i=0;i<clip.getItemCount();i++){
+            Uri uri=clip.getItemAt(i).getUri();if(uri!=null)uris.add(uri);
+        }
+        if(uris.isEmpty())return;
+        new Thread(()->{
+            int number=0;
+            for(Uri uri:uris){
+                final int position=++number;
+                try{
+                    LinkedHashMap<String,String> found=readLocalFile(uri);
+                    String name="Dosya "+position;
+                    try(android.database.Cursor c=getContentResolver().query(uri,new String[]{android.provider.OpenableColumns.DISPLAY_NAME},null,null,null)){
+                        if(c!=null && c.moveToFirst() && c.getString(0)!=null)name=c.getString(0);
+                    }catch(Exception ignored){}
+                    final String title="Yerel dosya: "+name;
+                    runOnUiThread(()->{if(!isDestroyed()&&!isFinishing())addFolder(title,found);});
+                }catch(Exception e){
+                    runOnUiThread(()->Toast.makeText(this,"Dosya "+position+" okunamadı. Diğer dosyalara devam ediliyor.",Toast.LENGTH_LONG).show());
+                }
+            }
+        }).start();
+    }
+    private LinkedHashMap<String,String> readLocalFile(Uri uri) throws Exception {
+        try(InputStream in=getContentResolver().openInputStream(uri)){
+            if(in==null)throw new IOException("Dosya açılamadı");
             byte[] bytes=bounded(in,16*1024*1024); LinkedHashMap<String,String> found=new LinkedHashMap<>();
             if(bytes.length>=4 && bytes[0]==80 && bytes[1]==75){
                 try(java.util.zip.ZipInputStream zip=new java.util.zip.ZipInputStream(new ByteArrayInputStream(bytes))){
@@ -235,8 +261,9 @@ public class MainActivity extends Activity {
                     }
                 }
             }else parseLocal(bytes,found);
-            if(found.isEmpty())throw new IOException(); runOnUiThread(()->{addFolder("Yerel dosya",found);});
-        }catch(Exception e){runOnUiThread(()->this.result.setText("Dosya okunamadı. HTTPS M3U/TXT, ZIP veya RAR4 gerekli. RAR5 desteklenmiyor."));}}).start();
+            if(found.isEmpty())throw new IOException("Kanal bulunamadı");
+            return found;
+        }
     }
     private void startScan(){
         if(ScanService.running){result.setText("Önce mevcut taramayı durdurun.");return;}
