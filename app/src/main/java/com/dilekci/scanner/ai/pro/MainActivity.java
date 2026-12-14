@@ -81,7 +81,7 @@ public class MainActivity extends Activity {
         search.setOnClickListener(v -> {
             String query = command.getText().toString().trim();
             search.setEnabled(false); download.setEnabled(false);
-            result.setText("Güncel kanal kataloğu araştırılıyor...");
+            result.setText("Katalog ve yayıncıların resmi siteleri araştırılıyor...");
             new Thread(() -> {
                 try {
                     LinkedHashMap<String,String> output = discoverStreams(query);
@@ -297,7 +297,7 @@ public class MainActivity extends Activity {
         URL url = new URL("https://iptv-org.github.io/api/" + name + ".json");
         HttpsURLConnection c = (HttpsURLConnection) url.openConnection();
         c.setConnectTimeout(15000); c.setReadTimeout(20000);
-        c.setInstanceFollowRedirects(false);
+        c.setInstanceFollowRedirects(false); c.setUseCaches(false);
         try {
             if(c.getResponseCode()!=200) throw new IOException("Katalog HTTP hatası");
             try(InputStream in=c.getInputStream(); ByteArrayOutputStream out=new ByteArrayOutputStream()) {
@@ -346,13 +346,47 @@ public class MainActivity extends Activity {
     }
     private LinkedHashMap<String,String> discoverStreams(String query) throws Exception {
         String q=normalize(query), country="";int longest=0;
-        for(String code:Locale.getISOCountries())for(String name:new String[]{new Locale("",code).getDisplayCountry(new Locale("tr","TR")),new Locale("",code).getDisplayCountry(Locale.ENGLISH)}){String key=normalize(name);if(key.length()>longest&&q.contains(key)){country=code;longest=key.length();}}
-        String terms=q.replaceAll("\\b(bana|bul|ara|m3u|iptv|tv|kanal|kanallari|kanallarini|yerel|canli|dunya|tum|liste|listesi)\\b"," ").trim();
-        JSONArray channels=catalog("channels"), streams=catalog("streams"); Map<String,JSONObject> eligible=new HashMap<>();
+        for(String code:Locale.getISOCountries())for(String name:new String[]{new Locale("",code).getDisplayCountry(new Locale("tr","TR")),new Locale("",code).getDisplayCountry(Locale.ENGLISH)}){String key=normalize(name);if(key.length()>longest&&(" "+q.replaceAll("[^\\p{L}\\p{N}]+"," ")+" ").contains(" "+key+" ")){country=code;longest=key.length();}}
+        String terms=q.replaceAll("\\b(bana|bul|ara|m3u|iptv|tv|kanal|kanallar|kanallari|kanallarini|kanallarindan|yerel|canli|dunya|tum|liste|listesi)\\b"," ").trim();
+        JSONArray channels=catalog("channels"), streams=catalog("streams"); Map<String,JSONObject> eligible=new LinkedHashMap<>();
         for(int i=0;i<channels.length();i++){JSONObject ch=channels.optJSONObject(i);if(ch==null||ch.optBoolean("is_nsfw",true)||!ch.isNull("closed"))continue;if(!country.isEmpty()&&!country.equals(ch.optString("country")))continue;if(country.isEmpty()&&!terms.isEmpty()&&!normalize(ch.optString("name")+" "+ch.optString("city")).contains(terms))continue;eligible.put(ch.optString("id"),ch);}
         LinkedHashMap<String,String> found=new LinkedHashMap<>();
         for(int i=0;i<streams.length();i++){JSONObject st=streams.optJSONObject(i);if(st==null)continue;JSONObject ch=eligible.get(st.optString("channel"));if(ch==null)continue;String link=st.optString("url");try{URL u=new URL(link), site=new URL(ch.optString("website"));String host=site.getHost().toLowerCase(Locale.ROOT).replaceFirst("^www[.]", "");String h=u.getHost().toLowerCase(Locale.ROOT);if(!"https".equals(u.getProtocol())||u.getUserInfo()!=null||host.isEmpty()||!(h.equals(host)||h.endsWith("."+host)))continue;found.putIfAbsent(link,ch.optString("name"));}catch(Exception ignored){}}
+        // Independent discovery from public broadcaster pages, without guessing stream URLs.
+        ArrayList<JSONObject> sites=new ArrayList<>(eligible.values());
+        Collections.shuffle(sites);
+        HashSet<String> visited=new HashSet<>();
+        int attempts=0;
+        for(JSONObject ch:sites){
+            if(attempts>=8)break;
+            try{
+                URL page=new URL(ch.optString("website"));
+                if(!"https".equalsIgnoreCase(page.getProtocol())||page.getUserInfo()!=null||!visited.add(page.getHost().toLowerCase(Locale.ROOT)))continue;
+                attempts++;
+                discoverOfficialPage(page,ch.optString("name"),found);
+            }catch(Exception ignored){}
+        }
         return found;
+    }
+    private void discoverOfficialPage(URL page,String name,LinkedHashMap<String,String> found) throws Exception {
+        HttpsURLConnection c=(HttpsURLConnection)page.openConnection();
+        c.setInstanceFollowRedirects(false);c.setUseCaches(false);
+        c.setConnectTimeout(3500);c.setReadTimeout(3500);
+        try{
+            if(c.getResponseCode()!=200)return;
+            String type=c.getContentType();if(type==null||!type.toLowerCase(Locale.ROOT).contains("text/html"))return;
+            String html;
+            try(InputStream in=c.getInputStream()){html=new String(bounded(in,1024*1024),StandardCharsets.UTF_8);}
+            // Only explicit public HTTPS HLS links on the broadcaster's own domain.
+            java.util.regex.Matcher m=java.util.regex.Pattern.compile("https://[^\\s\"'<>]+?\\.m3u8(?=[\\s\"'<>]|$)",java.util.regex.Pattern.CASE_INSENSITIVE).matcher(html);
+            String host=page.getHost().toLowerCase(Locale.ROOT).replaceFirst("^www[.]", "");
+            int count=0;
+            while(m.find()&&count<5){
+                URL u=new URL(m.group());String h=u.getHost().toLowerCase(Locale.ROOT);
+                if(u.getUserInfo()!=null||host.isEmpty()||!(h.equals(host)||h.endsWith("."+host)))continue;
+                found.putIfAbsent(u.toExternalForm(),name);count++;
+            }
+        }finally{c.disconnect();}
     }
     private int dp(int value){return Math.round(value*getResources().getDisplayMetrics().density);}
     private void addFixedButton(LinearLayout parent,Button button){
