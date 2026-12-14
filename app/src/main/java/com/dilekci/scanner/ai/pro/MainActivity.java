@@ -143,7 +143,7 @@ public class MainActivity extends Activity {
                 } catch(Exception e) { runOnUiThread(()->{result.setText("Liste indirilemedi veya okunamadı. HTTPS adresini ve liste biçimini kontrol edin.");download.setEnabled(true);search.setEnabled(true);}); }
             }).start();
         });
-        Button local = new Button(this); local.setText("DOSYADAN YÜKLE (M3U / M3U8 / TXT / ZIP)"); addFixedButton(layout,local);
+        Button local = new Button(this); local.setText("DOSYADAN YÜKLE (M3U / M3U8 / TXT / ZIP / RAR)"); addFixedButton(layout,local);
         local.setOnClickListener(v -> { Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT); pick.setType("*/*"); pick.addCategory(Intent.CATEGORY_OPENABLE); startActivityForResult(pick,61); });
         Button scan=new Button(this); scan.setText("KALİTE TESTİNİ BAŞLAT"); addFixedButton(layout,scan);
         scan.setOnClickListener(v -> new android.app.AlertDialog.Builder(this).setTitle("Yayın izni").setMessage("Yalnızca erişim ve test izniniz olan yayınları tarayın. Katalog kaydı tek başına izin kanıtı değildir.").setNegativeButton("İptal",null).setPositiveButton("Başlat",(d,w)->startScan()).show());
@@ -213,9 +213,30 @@ public class MainActivity extends Activity {
                         zip.closeEntry();
                     }
                 }
+            }else if(bytes.length>=7 && bytes[0]==82 && bytes[1]==97 && bytes[2]==114 && bytes[3]==33 && bytes[4]==26 && bytes[5]==7){
+                if(bytes[6]!=0)throw new IOException("RAR5 desteklenmiyor");
+                try(com.github.junrar.Archive archive=new com.github.junrar.Archive(new ByteArrayInputStream(bytes))){
+                    int entries=0,total=0;
+                    for(com.github.junrar.rarfile.FileHeader header:archive.getFileHeaders()){
+                        if(++entries>1000)throw new IOException("Arşiv sınırı");
+                        if(header.isDirectory())continue;
+                        long size=header.getFullUnpackSize();
+                        if(size<0 || size>16*1024*1024-total)throw new IOException("Boyut sınırı");
+                        String filename=header.getFileNameString().toLowerCase(Locale.ROOT);
+                        final ByteArrayOutputStream buffer=new ByteArrayOutputStream();
+                        final int remaining=16*1024*1024-total;
+                        OutputStream limited=new OutputStream(){
+                            @Override public void write(int b)throws IOException{if(buffer.size()>=remaining)throw new IOException("Boyut sınırı");buffer.write(b);}
+                            @Override public void write(byte[] b,int off,int len)throws IOException{if(len>remaining-buffer.size())throw new IOException("Boyut sınırı");buffer.write(b,off,len);}
+                        };
+                        archive.extractFile(header,limited);
+                        total+=buffer.size();
+                        if(filename.endsWith(".m3u")||filename.endsWith(".m3u8")||filename.endsWith(".txt"))parseLocal(buffer.toByteArray(),found);
+                    }
+                }
             }else parseLocal(bytes,found);
             if(found.isEmpty())throw new IOException(); runOnUiThread(()->{addFolder("Yerel dosya",found);});
-        }catch(Exception e){runOnUiThread(()->status.setText("Dosya okunamadı. HTTPS M3U/TXT veya ZIP gerekli."));}}).start();
+        }catch(Exception e){runOnUiThread(()->this.result.setText("Dosya okunamadı. HTTPS M3U/TXT, ZIP veya RAR4 gerekli. RAR5 desteklenmiyor."));}}).start();
     }
     private void startScan(){
         if(ScanService.running){result.setText("Önce mevcut taramayı durdurun.");return;}
