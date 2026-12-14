@@ -43,7 +43,7 @@ public class MainActivity extends Activity {
         layout.setPadding(dp(8),dp(6),dp(8),dp(6));
         layout.setBackgroundColor(Color.rgb(15,23,42));
         addText(layout,"DİLEKÇİ IPTV SCANNER AI PRO",16);
-        addText(layout,"V7.5 - Kalıcı klasörler",12);
+        addText(layout,"V9 - Arama geçmişi kontrolü",12);
         EditText command = new EditText(this);
         command.setSingleLine(true);
         command.setTextColor(Color.WHITE);
@@ -355,7 +355,8 @@ public class MainActivity extends Activity {
                     try{
                         android.content.SharedPreferences prefs=getSharedPreferences("discovery_history_v9",MODE_PRIVATE);
                         Set<String> seen=new HashSet<>(prefs.getStringSet(scope,Collections.emptySet()));
-                        for(String id:saved.keySet())if(id.startsWith(title+" - "))seen.addAll(saved.get(id).keySet());
+                        for(Map<String,String> entries:saved.values())seen.addAll(entries.keySet());
+                        for(Object value:prefs.getAll().values())if(value instanceof Set<?>)for(Object item:(Set<?>)value)if(item instanceof String)seen.add((String)item);
                         output.keySet().removeAll(seen);
                         if(output.isEmpty()){result.setText("Yeni kanal bulunamadı. Eski listeler korundu.");return;}
                         int before=saved.size();addFolder(title,output);
