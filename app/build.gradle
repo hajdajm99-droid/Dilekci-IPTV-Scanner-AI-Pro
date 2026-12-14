@@ -37,5 +37,5 @@ android {
 }
 
 dependencies {
-    implementation 'com.github.junrar:junrar:8.1.2'
+    implementation 'com.github.junrar:junrar:7.5.8'
 }
