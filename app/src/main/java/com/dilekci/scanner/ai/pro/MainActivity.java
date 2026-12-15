@@ -50,7 +50,10 @@ public class MainActivity extends Activity {
         command.setHintTextColor(Color.LTGRAY);
         command.setHint("Ülke adı: Örnek Kanada");
         command.setTextSize(14); layout.addView(command,new LinearLayout.LayoutParams(-1,dp(34)));
-        Button countrySearch=new Button(this); countrySearch.setText("ÜLKE BAZLI KANAL ARA"); addFixedButton(layout,countrySearch);
+        Button countrySearch=new Button(this); countrySearch.setText("ÜLKE BAZLI KANAL ARA"); LinearLayout aiRow=new LinearLayout(this); aiRow.setOrientation(LinearLayout.HORIZONTAL); layout.addView(aiRow,new LinearLayout.LayoutParams(-1,dp(34)));
+        countrySearch.setTextSize(12); aiRow.addView(countrySearch,new LinearLayout.LayoutParams(0,-1,1));
+        Button aiSettings = new Button(this); aiSettings.setText("AI AYARLARI / BAĞLANTI TESTİ"); aiSettings.setTextSize(12); aiRow.addView(aiSettings,new LinearLayout.LayoutParams(0,-1,1));
+        aiSettings.setOnClickListener(v -> showAiSettings());
         EditText address = new EditText(this);
         address.setSingleLine(true);
         address.setTextColor(Color.WHITE);
@@ -77,9 +80,24 @@ public class MainActivity extends Activity {
         });
         result = new TextView(this); result.setTextColor(Color.WHITE); result.setTextSize(14); result.setText("Yayın listesi bekleniyor.");
         countrySearch.setOnClickListener(v -> {
-            String code=findCountry(command.getText().toString());
-            if(code.isEmpty()){result.setText("Geçerli bir ülke adı yazın.");return;}
-            runDiscovery(code,"country_"+code,"Ülke: "+new Locale("",code).getDisplayCountry(new Locale("tr","TR")),countrySearch,download);
+            String query=command.getText().toString().trim();
+            if(query.isEmpty() || query.length()>300){result.setText("Geçerli bir ülke adı yazın.");return;}
+            countrySearch.setEnabled(false);download.setEnabled(false);
+            result.setText("Ülke belirleniyor...");
+            new Thread(()->{
+                String normal=findCountry(query), chosen=normal;
+                String mode="Normal arama";
+                try {
+                    String ai=askCountry(query);
+                    if(normal.isEmpty() || normal.equals(ai)){chosen=ai;mode="AI destekli arama";}
+                }catch(Exception ignored){}
+                final String code=chosen, label=mode;
+                runOnUiThread(()->{
+                    if(isDestroyed()||isFinishing())return;
+                    if(code.isEmpty()){result.setText("Geçerli bir ülke adı yazın.");countrySearch.setEnabled(true);download.setEnabled(true);return;}
+                    runDiscovery(code,"country_"+code,"Ülke: "+new Locale("",code).getDisplayCountry(new Locale("tr","TR")),countrySearch,download,label);
+                });
+            }).start();
         });
 
         download.setOnClickListener(v -> {
@@ -335,14 +353,62 @@ public class MainActivity extends Activity {
         if(selected.isEmpty())return; final Set<String> ids=new LinkedHashSet<>(selected);
         new android.app.AlertDialog.Builder(this).setTitle("Seçilen klasörler silinsin mi?").setMessage("Dışa aktarılan M3U dosyaları silinmez.").setNegativeButton("İptal",null).setPositiveButton("Sil",(d,w)->{LinkedHashMap<String,LinkedHashMap<String,String>> backup=new LinkedHashMap<>(saved);for(String id:ids)saved.remove(id);if(!persist()){saved.clear();saved.putAll(backup);result.setText("Silme kaydedilemedi.");return;}selected.removeAll(ids);renderFolders();}).show();
     }
+    // PocketPal: only the configured local endpoint; never follow redirects.
+    private static final String AI_BASE="http://192.168.1.101:8080";
+    private volatile String aiKey=""; // session only, never written to disk
+    private void showAiSettings(){
+        LinearLayout fields=new LinearLayout(this); fields.setOrientation(LinearLayout.VERTICAL);
+        EditText server=new EditText(this);server.setSingleLine(true);server.setText(AI_BASE);fields.addView(server);
+        EditText key=new EditText(this);key.setSingleLine(true);key.setInputType(129);key.setHint("PocketPal API anahtarı");key.setText(aiKey);fields.addView(key);
+        new android.app.AlertDialog.Builder(this).setTitle("AI AYARLARI")
+            .setMessage("Yalnızca güvenilir ev Wi-Fi ağı. HTTP şifreli değildir. Anahtar uygulama kapanınca unutulur.")
+            .setView(fields).setNegativeButton("İptal",null)
+            .setNeutralButton("AI kapat",(d,w)->{aiKey="";result.setText("Normal arama etkin.");})
+            .setPositiveButton("Bağlantıyı test et",(d,w)->{
+                String base=server.getText().toString().trim().replaceAll("/+$", "");
+                String secret=key.getText().toString().trim();
+                if(!AI_BASE.equals(base)||secret.isEmpty()||secret.length()>512||secret.contains("\n")||secret.contains("\r")){
+                    result.setText("Yerel sunucu adresini ve API anahtarını kontrol edin.");return;
+                }
+                aiKey=secret;result.setText("AI bağlantısı test ediliyor...");
+                new Thread(()->{
+                    boolean ok=false;
+                    try{ok="MX".equals(askCountry("Meksika"));}catch(Exception ignored){}
+                    final boolean success=ok;
+                    runOnUiThread(()->{if(!isDestroyed()&&!isFinishing())result.setText(success?"AI bağlantısı başarılı.":"AI testi başarısız. Normal arama kullanılabilir.");});
+                }).start();
+            }).show();
+    }
+    private JSONObject aiRequest(String path,JSONObject payload,String key) throws Exception {
+        java.net.HttpURLConnection c=(java.net.HttpURLConnection)new URL(AI_BASE+path).openConnection(java.net.Proxy.NO_PROXY);
+        c.setInstanceFollowRedirects(false);c.setConnectTimeout(3500);c.setReadTimeout(20000);c.setUseCaches(false);
+        c.setRequestProperty("Authorization","Bearer "+key);
+        try{
+            if(payload!=null){c.setRequestMethod("POST");c.setDoOutput(true);c.setRequestProperty("Content-Type","application/json");try(OutputStream out=c.getOutputStream()){out.write(payload.toString().getBytes(StandardCharsets.UTF_8));}}
+            if(c.getResponseCode()!=200)throw new IOException("AI HTTP error");
+            try(InputStream in=c.getInputStream()){return new JSONObject(new String(bounded(in,256*1024),StandardCharsets.UTF_8));}
+        }finally{c.disconnect();}
+    }
+    private String askCountry(String query) throws Exception {
+        String key=aiKey;if(key.isEmpty())throw new IOException("AI disabled");
+        JSONArray models=aiRequest("/v1/models",null,key).getJSONArray("data");
+        String model=models.getJSONObject(0).getString("id");
+        JSONArray messages=new JSONArray();
+        messages.put(new JSONObject().put("role","system").put("content","Identify the country in the user text. Return only its ISO 3166-1 alpha-2 code, or UNKNOWN. Example: Meksika -> MX."));
+        messages.put(new JSONObject().put("role","user").put("content",query));
+        JSONObject payload=new JSONObject().put("model",model).put("messages",messages).put("temperature",0).put("max_tokens",12).put("stream",false);
+        String code=aiRequest("/v1/chat/completions",payload,key).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content").trim().toUpperCase(Locale.ROOT);
+        if(!Arrays.asList(Locale.getISOCountries()).contains(code))throw new IOException("Invalid country");
+        return code;
+    }
     private String findCountry(String query){
         String q=normalize(query), country="";int longest=0;
         for(String code:Locale.getISOCountries())for(String name:new String[]{new Locale("",code).getDisplayCountry(new Locale("tr","TR")),new Locale("",code).getDisplayCountry(Locale.ENGLISH)}){String key=normalize(name);if(key.length()>longest&&(" "+q.replaceAll("[^\\p{L}\\p{N}]+"," ")+" ").contains(" "+key+" ")){country=code;longest=key.length();}}
         return country;
     }
-    private void runDiscovery(String code,String scope,String title,Button country,Button download){
+    private void runDiscovery(String code,String scope,String title,Button country,Button download,String mode){
         country.setEnabled(false);download.setEnabled(false);
-        result.setText(title+" - yeni yayınlar araştırılıyor...");
+        result.setText(mode+" | "+title+" - yeni yayınlar araştırılıyor...");
         new Thread(()->{
             try{
                 LinkedHashMap<String,String> output=discoverStreams(code);
@@ -354,7 +420,7 @@ public class MainActivity extends Activity {
                         for(Map<String,String> entries:saved.values())seen.addAll(entries.keySet());
                         int total=output.size();
                         output.keySet().removeAll(seen);
-                        String report="Bulunan: "+total+" | Eski: "+(total-output.size())+" | Yeni: "+output.size();
+                        String report=mode+" | Bulunan: "+total+" | Eski: "+(total-output.size())+" | Yeni: "+output.size();
                         if(output.isEmpty()){result.setText(report+"\nYeni kanal bulunamadı. Eski listeler korundu.");return;}
                         int before=saved.size();addFolder(title,output);
                         if(saved.size()>before){
