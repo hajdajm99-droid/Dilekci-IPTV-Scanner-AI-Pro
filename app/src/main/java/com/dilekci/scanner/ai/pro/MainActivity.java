@@ -43,7 +43,7 @@ public class MainActivity extends Activity {
         layout.setPadding(dp(8),dp(6),dp(8),dp(6));
         layout.setBackgroundColor(Color.rgb(15,23,42));
         addText(layout,"DİLEKÇİ IPTV SCANNER AI PRO",16);
-        addText(layout,"V9 - Ülke bazlı arama",12);
+        addText(layout,"V10 - Ülke bazlı arama testi",12);
         EditText command = new EditText(this);
         command.setSingleLine(true);
         command.setTextColor(Color.WHITE);
@@ -290,7 +290,7 @@ public class MainActivity extends Activity {
         c.setConnectTimeout(15000); c.setReadTimeout(20000);
         c.setInstanceFollowRedirects(false); c.setUseCaches(false);
         try {
-            if(c.getResponseCode()!=200) throw new IOException("Katalog HTTP hatası");
+            if(c.getResponseCode()!=200) throw new IOException("Katalog HTTP hatası: "+c.getResponseCode()+"");
             try(InputStream in=c.getInputStream(); ByteArrayOutputStream out=new ByteArrayOutputStream()) {
                 byte[] buf=new byte[8192]; int n;
                 while((n=in.read(buf))!=-1) {
@@ -364,7 +364,7 @@ public class MainActivity extends Activity {
                         }
                     }finally{country.setEnabled(true);download.setEnabled(true);}
                 });
-            }catch(Exception e){runOnUiThread(()->{result.setText("Arama tamamlanamadı. İnternet bağlantısını kontrol edin.");country.setEnabled(true);download.setEnabled(true);});}
+            }catch(Exception e){runOnUiThread(()->{result.setText("Arama tamamlanamadı. Katalog erişimini ve internet bağlantısını kontrol edin.");country.setEnabled(true);download.setEnabled(true);});}
         }).start();
     }
     private LinkedHashMap<String,String> discoverStreams(String country) throws Exception {
@@ -374,15 +374,17 @@ public class MainActivity extends Activity {
         for(int i=0;i<streams.length();i++){JSONObject st=streams.optJSONObject(i);if(st==null)continue;JSONObject ch=eligible.get(st.optString("channel"));if(ch==null)continue;String link=st.optString("url");try{URL u=new URL(link), site=new URL(ch.optString("website"));String host=site.getHost().toLowerCase(Locale.ROOT).replaceFirst("^www[.]", "");String h=u.getHost().toLowerCase(Locale.ROOT);if(!"https".equals(u.getProtocol())||u.getUserInfo()!=null||host.isEmpty()||!(h.equals(host)||h.endsWith("."+host)))continue;found.putIfAbsent(link,ch.optString("name"));}catch(Exception ignored){}}
         // Independent discovery from public broadcaster pages, without guessing stream URLs.
         ArrayList<JSONObject> sites=new ArrayList<>(eligible.values());
-        Collections.shuffle(sites);
+        sites.sort(Comparator.comparing(ch -> ch.optString("name"), String.CASE_INSENSITIVE_ORDER));
         HashSet<String> visited=new HashSet<>();
         int attempts=0;
         for(JSONObject ch:sites){
-            if(attempts>=8)break;
+            if(attempts>=40)break;
             try{
                 URL page=new URL(ch.optString("website"));
                 if(!"https".equalsIgnoreCase(page.getProtocol())||page.getUserInfo()!=null||!visited.add(page.getHost().toLowerCase(Locale.ROOT)))continue;
                 attempts++;
+                final int checked=attempts;
+                runOnUiThread(()->{if(!isDestroyed()&&!isFinishing())result.setText("Resmi yayıncı siteleri inceleniyor: "+checked+" / en fazla 40");});
                 discoverOfficialPage(page,ch.optString("name"),found);
             }catch(Exception ignored){}
         }
