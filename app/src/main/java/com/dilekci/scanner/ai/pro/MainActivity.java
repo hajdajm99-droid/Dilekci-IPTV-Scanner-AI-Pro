@@ -372,10 +372,17 @@ public class MainActivity extends Activity {
                 }
                 aiKey=secret;result.setText("AI bağlantısı test ediliyor...");
                 new Thread(()->{
-                    boolean ok=false;
-                    try{ok="MX".equals(askCountry("Meksika"));}catch(Exception ignored){}
-                    final boolean success=ok;
-                    runOnUiThread(()->{if(!isDestroyed()&&!isFinishing())result.setText(success?"AI bağlantısı başarılı.":"AI testi başarısız. Normal arama kullanılabilir.");});
+                    String report;
+                    try {
+                        JSONArray models=aiRequest("/v1/models",null,secret).getJSONArray("data");
+                        if(models.length()==0)throw new IOException("Sunucu erişilebilir fakat model yüklü değil.");
+                        try {
+                            String code=askCountry("Meksika");
+                            report="MX".equals(code)?"AI bağlantısı başarılı. Model testi: MX.":"Sunucu ve model listesi başarılı; ülke cevabı yanlış.";
+                        } catch(Exception e){report="Model listesi başarılı; cevap testi: "+aiError(e);}
+                    } catch(Exception e){report="AI sunucu testi: "+aiError(e);}
+                    final String message=report;
+                    runOnUiThread(()->{if(!isDestroyed()&&!isFinishing())result.setText(message);});
                 }).start();
             }).show();
     }
@@ -385,9 +392,24 @@ public class MainActivity extends Activity {
         c.setRequestProperty("Authorization","Bearer "+key);
         try{
             if(payload!=null){c.setRequestMethod("POST");c.setDoOutput(true);c.setRequestProperty("Content-Type","application/json");try(OutputStream out=c.getOutputStream()){out.write(payload.toString().getBytes(StandardCharsets.UTF_8));}}
-            if(c.getResponseCode()!=200)throw new IOException("AI HTTP error");
+            int http=c.getResponseCode();
+            if(http!=200)throw new IOException("HTTP "+http);
             try(InputStream in=c.getInputStream()){return new JSONObject(new String(bounded(in,256*1024),StandardCharsets.UTF_8));}
         }finally{c.disconnect();}
+    }
+    private String aiError(Exception e){
+        if(e instanceof java.net.SocketTimeoutException)return "Zaman aşımı.";
+        if(e instanceof java.net.ConnectException)return "Sunucuya bağlantı kurulamadı.";
+        if(e instanceof java.net.NoRouteToHostException)return "Yerel ağ erişilemiyor.";
+        if(e instanceof org.json.JSONException)return "API yanıt biçimi beklenenden farklı.";
+        String m=e.getMessage();
+        if(m!=null){
+            if(m.equals("HTTP 401")||m.equals("HTTP 403"))return m+" - API anahtarı veya erişim izni reddedildi.";
+            if(m.matches("HTTP [0-9]{3}"))return m;
+            if(m.toLowerCase(Locale.ROOT).contains("cleartext"))return "Android HTTP ağ izni engelliyor.";
+            if(m.equals("Sunucu erişilebilir fakat model yüklü değil.")||m.equals("Model geçerli ülke kodu döndürmedi."))return m;
+        }
+        return "Bağlantı veya API hatası: "+e.getClass().getSimpleName();
     }
     private String askCountry(String query) throws Exception {
         String key=aiKey;if(key.isEmpty())throw new IOException("AI disabled");
@@ -398,7 +420,7 @@ public class MainActivity extends Activity {
         messages.put(new JSONObject().put("role","user").put("content",query));
         JSONObject payload=new JSONObject().put("model",model).put("messages",messages).put("temperature",0).put("max_tokens",12).put("stream",false);
         String code=aiRequest("/v1/chat/completions",payload,key).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content").trim().toUpperCase(Locale.ROOT);
-        if(!Arrays.asList(Locale.getISOCountries()).contains(code))throw new IOException("Invalid country");
+        if(!Arrays.asList(Locale.getISOCountries()).contains(code))throw new IOException("Model geçerli ülke kodu döndürmedi.");
         return code;
     }
     private String findCountry(String query){
