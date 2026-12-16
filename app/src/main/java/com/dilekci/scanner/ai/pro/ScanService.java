@@ -20,6 +20,19 @@ public class ScanService extends Service {
     private HandlerThread worker;
     private Handler handler;
     private volatile boolean destroyed;
+    private volatile String stage="Bekleme";
+    private volatile long stageSince=SystemClock.elapsedRealtime();
+    private volatile boolean stopRequested;
+    private final Handler monitor=new Handler(Looper.getMainLooper());
+    private void stage(String value){stageSince=SystemClock.elapsedRealtime();stage=value;}
+    private final Runnable watchdog=new Runnable(){public void run(){
+        if(destroyed)return;
+        long seconds=(SystemClock.elapsedRealtime()-stageSince)/1000;
+        if(running && seconds>=65){
+            status="V3 teşhis: "+stage+" | "+seconds+" sn | "+(stopRequested?"Durdurma bekliyor":"İşlem yanıt vermiyor");
+        }
+        monitor.postDelayed(this,1000);
+    }};
     private final LinkedHashMap<String,String> queue=new LinkedHashMap<>();
     private final LinkedHashMap<String,String> passed=new LinkedHashMap<>();
     private final Map<String,String> bestUrl=new HashMap<>();
@@ -44,7 +57,7 @@ public class ScanService extends Service {
             if(service.player!=null && !service.destroyed)try{Surface latest=surface; service.player.setSurface(latest!=null&&latest.isValid()?latest:null);}catch(Exception ignored){}
         });
     }
-    @Override public void onCreate(){super.onCreate();worker=new HandlerThread("DilekciScan", android.os.Process.THREAD_PRIORITY_BACKGROUND);worker.start();handler=new Handler(worker.getLooper());instance=this;
+    @Override public void onCreate(){super.onCreate();worker=new HandlerThread("DilekciScan", android.os.Process.THREAD_PRIORITY_BACKGROUND);worker.start();handler=new Handler(worker.getLooper());instance=this;monitor.post(watchdog);
         if(Build.VERSION.SDK_INT>=26)getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel("scan","Kanal tarama",NotificationManager.IMPORTANCE_LOW));
     }
     private Notification notification(){
@@ -55,10 +68,10 @@ public class ScanService extends Service {
     }
     private void update(String s){status=s;getSystemService(NotificationManager.class).notify(71,notification());}
     @Override public int onStartCommand(Intent intent,int flags,int id){
-        if(intent==null||STOP.equals(intent.getAction())){handler.post(()->end("Tarama durduruldu."+counters()));return START_NOT_STICKY;}
+        if(intent==null||STOP.equals(intent.getAction())){stopRequested=true;handler.post(()->end("Tarama durduruldu."+counters()));return START_NOT_STICKY;}
         if(!START.equals(intent.getAction()))return START_NOT_STICKY;
         if(running)return START_NOT_STICKY;
-        running=true;status="Liste hazırlanıyor";startForeground(71,notification());
+        stopRequested=false;stage("Liste hazırlama");running=true;status="Liste hazırlanıyor";startForeground(71,notification());
         handler.post(this::begin);return START_NOT_STICKY;
     }
     private void begin(){
@@ -76,21 +89,21 @@ public class ScanService extends Service {
         Map.Entry<String,String> entry=pending.next();
         currentUrl=entry.getKey();currentName=entry.getValue();pending.remove();
         final int t=++token;String url=currentUrl;update("Test: "+currentName+" | "+(index+1)+"/"+total+counters());
-        try{player=new MediaPlayer();player.setDataSource(this,Uri.parse(url));player.setVolume(0,0);player.setWakeMode(this,PowerManager.PARTIAL_WAKE_LOCK);Surface preview=surface;if(preview!=null&&preview.isValid())player.setSurface(preview);
+        try{stage("MediaPlayer oluşturma");player=new MediaPlayer();stage("setDataSource");player.setDataSource(this,Uri.parse(url));stage("Oynatıcı ayarları");player.setVolume(0,0);player.setWakeMode(this,PowerManager.PARTIAL_WAKE_LOCK);Surface preview=surface;if(preview!=null&&preview.isValid())player.setSurface(preview);
             player.setOnErrorListener((p,w,e)->{finish(t,false);return true;});player.setOnCompletionListener(p->finish(t,false));
-            player.setOnPreparedListener(p->{if(t!=token)return;try{p.start();sample(t,0,-1,0);}catch(Exception e){finish(t,false);}});
-            player.prepareAsync();handler.postDelayed(()->{if(t==token&&running){timedOut++;finish(t,false);}},60000);
+            player.setOnPreparedListener(p->{if(t!=token)return;try{stage("start");p.start();sample(t,0,-1,0);}catch(Exception e){finish(t,false);}});
+            stage("prepareAsync");player.prepareAsync();stage("Hazırlanma bekleniyor");handler.postDelayed(()->{if(t==token&&running){timedOut++;finish(t,false);}},60000);
         }catch(Exception e){finish(t,false);}
     }
     private void sample(int t,int count,int last,int misses){
         handler.postDelayed(()->{
             if(t!=token||!running||player==null)return;
             try{
-                int pos=player.getCurrentPosition();
-                boolean moving=player.isPlaying()&&(last<0||pos>last);
+                stage("getCurrentPosition");int pos=player.getCurrentPosition();
+                stage("isPlaying");boolean moving=player.isPlaying()&&(last<0||pos>last);
                 int bad=moving?0:misses+1;
                 if(bad>=3){stalled++;finish(t,false);return;}
-                int height=player.getVideoHeight();
+                stage("getVideoHeight");int height=player.getVideoHeight();
                 if(count>=3&&height>0&&height<720){lowQuality++;finish(t,false);return;}
                 if(count>=14&&moving&&height>=720){finish(t,true);return;}
                 sample(t,moving?count+1:0,pos,bad);
@@ -102,14 +115,14 @@ public class ScanService extends Service {
         token++;
         if(ok){
             String u=currentUrl, name=currentName, key=channelKey(name,u);
-            long quality=(long)player.getVideoHeight()*100000L+player.getVideoWidth();
+            stage("Kalite ölçümü");long quality=(long)player.getVideoHeight()*100000L+player.getVideoWidth();
             String previous=bestUrl.get(key);
             if(previous!=null){duplicates++;failed++;}
             if(previous==null||quality>bestQuality.get(key)){
                 if(previous!=null)passed.remove(previous);
                 passed.put(u,name);bestUrl.put(key,u);bestQuality.put(key,quality);
                 release();
-                try{save();}catch(Exception e){saveErrors++;}
+                try{stage("M3U kayıt");save();}catch(Exception e){saveErrors++;}
             }
         }
         else failed++;
@@ -127,10 +140,10 @@ public class ScanService extends Service {
         }
         writer.flush();
     }
-    private void release(){if(player!=null){MediaPlayer old=player;player=null;try{old.setOnPreparedListener(null);old.setOnErrorListener(null);old.setOnCompletionListener(null);}catch(Exception ignored){}try{old.release();}catch(Exception ignored){}}}
+    private void release(){if(player!=null){MediaPlayer old=player;player=null;stage("Dinleyicileri kaldırma");try{old.setOnPreparedListener(null);old.setOnErrorListener(null);old.setOnCompletionListener(null);}catch(Exception ignored){}try{stage("release");old.release();stage("Oynatıcı kapandı");}catch(Exception ignored){}}}
     private void end(String s){running=false;token++;handler.removeCallbacksAndMessages(null);release();queue.clear();passed.clear();bestUrl.clear();bestQuality.clear();currentUrl=null;currentName=null;status=s;stopForeground(true);stopSelf();}
     @Override public void onDestroy(){
-        destroyed=true;running=false;if(instance==this)instance=null;
+        destroyed=true;monitor.removeCallbacks(watchdog);running=false;if(instance==this)instance=null;
         handler.post(()->{token++;handler.removeCallbacksAndMessages(null);release();queue.clear();passed.clear();bestUrl.clear();bestQuality.clear();currentUrl=null;currentName=null;worker.quitSafely();});
         super.onDestroy();
     }
