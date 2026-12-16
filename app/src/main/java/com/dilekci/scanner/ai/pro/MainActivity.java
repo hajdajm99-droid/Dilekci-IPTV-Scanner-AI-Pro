@@ -522,17 +522,39 @@ public class MainActivity extends Activity {
                 unique.putIfAbsent(page.toExternalForm(),ch);
             }catch(Exception ignored){}
         }
-        sites=new ArrayList<>(unique.values());
+        // Interleave countries and distinct broadcaster domains before revisiting a country.
+        Map<String,ArrayDeque<JSONObject>> byCountry=new TreeMap<>();
+        Set<String> domains=new HashSet<>();
+        for(JSONObject ch:unique.values()){
+            try{
+                String nation=ch.optString("country");
+                String host=new URL(ch.optString("website")).getHost().toLowerCase(Locale.ROOT).replaceFirst("^www[.]", "");
+                if(!domains.add(nation+"|"+host))continue;
+                byCountry.computeIfAbsent(nation,k->new ArrayDeque<>()).add(ch);
+            }catch(Exception ignored){}
+        }
+        sites=new ArrayList<>();
+        boolean remaining=true;
+        while(remaining){
+            remaining=false;
+            for(ArrayDeque<JSONObject> group:byCountry.values()){
+                if(!group.isEmpty()){sites.add(group.removeFirst());remaining=true;}
+            }
+        }
         android.content.SharedPreferences progress=getSharedPreferences("discovery_sources_v10",MODE_PRIVATE);
-        String cursorKey="cursor_"+country;
+        String cursorKey="balanced_cursor_"+country;
         int size=sites.size();
         int start=size==0?0:Math.floorMod(progress.getInt(cursorKey,0),size);
-        int limit=Math.min(40,size), attempts=0;
+        int limit=Math.min(250,size), attempts=0;
+        long deadline=android.os.SystemClock.elapsedRealtime()+180000L;
+        Set<String> visitedCountries=new HashSet<>();
         for(int offset=0;offset<limit;offset++){
-            if(isDestroyed()||isFinishing())break;
+            if(isDestroyed()||isFinishing()||android.os.SystemClock.elapsedRealtime()>=deadline)break;
             JSONObject ch=sites.get((start+offset)%size);
+            visitedCountries.add(ch.optString("country"));
+            final int nations=visitedCountries.size();
             final int checked=++attempts;
-            runOnUiThread(()->{if(!isDestroyed()&&!isFinishing())result.setText("Yayıncı kaynakları: "+checked+" / "+limit+" | Toplam aday: "+size);});
+            runOnUiThread(()->{if(!isDestroyed()&&!isFinishing())result.setText("Yayıncı kaynakları: "+checked+" / "+limit+" | Ülke: "+nations+" / "+byCountry.size()+" | Toplam aday: "+size);});
             try{
                 URL page=new URL(ch.optString("website"));
                 String name=ch.optString("name");
