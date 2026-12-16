@@ -22,6 +22,7 @@ public class MainActivity extends Activity {
     private boolean visible;
     private TextView status;
     private TextView result;
+    private String lastResearchReport="Henüz araştırma sonucu yok.";
     private LinearLayout folders;
     private ScrollView folderScroll;
     private final Handler timer = new Handler(Looper.getMainLooper());
@@ -165,6 +166,7 @@ public class MainActivity extends Activity {
         Button stop=new Button(this); stop.setText("TARAMAYI DURDUR"); addFixedButton(layout,stop); stop.setOnClickListener(v -> {stopScan();});
         Button merge=new Button(this); merge.setText("SEÇİLENLERİ BİRLEŞTİR"); addFixedButton(layout,merge); merge.setOnClickListener(v->mergeFolders());
         Button delete=new Button(this); delete.setText("SEÇİLENLERİ SİL"); addFixedButton(layout,delete); delete.setOnClickListener(v->deleteFolders());
+        Button researchResults=new Button(this); researchResults.setText("ARAŞTIRMA SONUÇLARI"); addFixedButton(layout,researchResults); researchResults.setOnClickListener(v->showResearchResults());
         addText(layout,"KANAL KLASÖRLERİ",14);
         ScrollView scroll=new ScrollView(this); scroll.setFillViewport(true); scroll.setFocusable(true); LinearLayout contents=new LinearLayout(this); contents.setOrientation(LinearLayout.VERTICAL); contents.addView(result); folders=new LinearLayout(this); folders.setOrientation(LinearLayout.VERTICAL); contents.addView(folders); scroll.addView(contents,new ScrollView.LayoutParams(-1,-2)); folderScroll=scroll;
         layout.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
@@ -466,6 +468,29 @@ public class MainActivity extends Activity {
         for(String code:Locale.getISOCountries())for(String name:new String[]{new Locale("",code).getDisplayCountry(new Locale("tr","TR")),new Locale("",code).getDisplayCountry(Locale.ENGLISH)}){String key=normalize(name);if(key.length()>longest&&(" "+q.replaceAll("[^\\p{L}\\p{N}]+"," ")+" ").contains(" "+key+" ")){country=code;longest=key.length();}}
         return country;
     }
+    private void showResearchResults(){
+        ScrollView scroll=new ScrollView(this);
+        scroll.setFocusable(true); scroll.setFocusableInTouchMode(true);
+        TextView text=new TextView(this); text.setTextSize(14);
+        text.setTextColor(Color.WHITE); text.setPadding(dp(16),dp(12),dp(16),dp(12));
+        text.setText(lastResearchReport.replace(" | ","\n"));
+        scroll.setBackgroundColor(Color.rgb(15,23,42));
+        scroll.addView(text,new ScrollView.LayoutParams(-1,-2));
+        android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this)
+            .setTitle("ARAŞTIRMA SONUÇLARI").setView(scroll).setPositiveButton("Kapat",null).create();
+        dialog.show();
+        if(dialog.getWindow()!=null)dialog.getWindow().setLayout((int)(getResources().getDisplayMetrics().widthPixels*.80f),(int)(getResources().getDisplayMetrics().heightPixels*.78f));
+        scroll.setOnKeyListener((v,key,event)->{
+            if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;
+            if(key==android.view.KeyEvent.KEYCODE_DPAD_DOWN){scroll.smoothScrollBy(0,dp(72));return true;}
+            if(key==android.view.KeyEvent.KEYCODE_DPAD_UP){scroll.smoothScrollBy(0,-dp(72));return true;}
+            return false;
+        });
+        scroll.requestFocus();
+    }
+    private void publishResearchReport(String report){
+        lastResearchReport=report; result.setText(report);
+    }
     private void runDiscovery(String code,String scope,String title,Button country,Button download,String mode){
         country.setEnabled(false);download.setEnabled(false);
         result.setText(mode+" | "+title+" - yeni yayınlar araştırılıyor...");
@@ -481,7 +506,7 @@ public class MainActivity extends Activity {
                         int total=output.size();
                         output.keySet().removeAll(seen);
                         String report=mode+" | Bulunan: "+total+" | Eski: "+(total-output.size())+" | Yeni: "+output.size()+extraCatalogReport;
-                        if(output.isEmpty()){result.setText(report+"\nYeni kanal bulunamadı. Eski listeler korundu.");return;}
+                        if(output.isEmpty()){publishResearchReport(report+"\nYeni kanal bulunamadı. Eski listeler korundu.");return;}
                         int before=saved.size();
                         if("*".equals(code)){
                             Map<String,LinkedHashMap<String,String>> grouped=new TreeMap<>();
@@ -500,11 +525,11 @@ public class MainActivity extends Activity {
                         if(saved.size()>before){
                             seen.addAll(output.keySet());
                             boolean stored=prefs.edit().putStringSet(scope,seen).commit();
-                            result.setText(report+" | Henüz test edilmedi."+(stored?"":" | Arama geçmişi kaydedilemedi."));
-                        }
+                            publishResearchReport(report+" | Henüz test edilmedi."+(stored?"":" | Arama geçmişi kaydedilemedi."));
+                        }else publishResearchReport(report+" | Yeni klasör kaydedilemedi.");
                     }finally{country.setEnabled(true);download.setEnabled(true);}
                 });
-            }catch(Exception e){runOnUiThread(()->{result.setText("Arama tamamlanamadı. Katalog erişimini ve internet bağlantısını kontrol edin.");country.setEnabled(true);download.setEnabled(true);});}
+            }catch(Exception e){runOnUiThread(()->{publishResearchReport("Arama tamamlanamadı. Katalog erişimini ve internet bağlantısını kontrol edin.");country.setEnabled(true);download.setEnabled(true);});}
         }).start();
     }
 
