@@ -49,7 +49,7 @@ public class MainActivity extends Activity {
         command.setSingleLine(true);
         command.setTextColor(Color.WHITE);
         command.setHintTextColor(Color.LTGRAY);
-        command.setHint("Ülke adı: Örnek Kanada");
+        command.setHint("Ülke adı veya Tüm dünya");
         command.setTextSize(14); layout.addView(command,new LinearLayout.LayoutParams(-1,dp(34)));
         Button countrySearch=new Button(this); countrySearch.setText("ÜLKE BAZLI KANAL ARA"); LinearLayout aiRow=new LinearLayout(this); aiRow.setOrientation(LinearLayout.HORIZONTAL); layout.addView(aiRow,new LinearLayout.LayoutParams(-1,dp(34)));
         countrySearch.setTextSize(12); aiRow.addView(countrySearch,new LinearLayout.LayoutParams(0,-1,1));
@@ -82,6 +82,10 @@ public class MainActivity extends Activity {
         result = new TextView(this); result.setTextColor(Color.WHITE); result.setTextSize(14); result.setText("Yayın listesi bekleniyor.");
         countrySearch.setOnClickListener(v -> {
             String query=command.getText().toString().trim();
+            String worldQuery=normalize(query);
+            if(worldQuery.equals("dunya") || worldQuery.contains("tum dunya") || worldQuery.contains("butun dunya")){
+                runDiscovery("*","world_v10","Dünya TV",countrySearch,download,"Dünya katalog araması");return;
+            }
             if(query.isEmpty() || query.length()>300){result.setText("Geçerli bir ülke adı yazın.");return;}
             countrySearch.setEnabled(false);download.setEnabled(false);
             result.setText("Ülke belirleniyor...");
@@ -477,7 +481,21 @@ public class MainActivity extends Activity {
                         output.keySet().removeAll(seen);
                         String report=mode+" | Bulunan: "+total+" | Eski: "+(total-output.size())+" | Yeni: "+output.size();
                         if(output.isEmpty()){result.setText(report+"\nYeni kanal bulunamadı. Eski listeler korundu.");return;}
-                        int before=saved.size();addFolder(title,output);
+                        int before=saved.size();
+                        if("*".equals(code)){
+                            Map<String,LinkedHashMap<String,String>> grouped=new TreeMap<>();
+                            for(Map.Entry<String,String> entry:output.entrySet()){
+                                String name=entry.getValue();int split=name.indexOf(" | ");
+                                String nation=split>0?name.substring(0,split):"Bilinmeyen ülke";
+                                grouped.computeIfAbsent(nation,k->new LinkedHashMap<>()).put(entry.getKey(),split>0?name.substring(split+3):name);
+                            }
+                            Set<String> storedUrls=new HashSet<>();
+                            for(Map.Entry<String,LinkedHashMap<String,String>> group:grouped.entrySet()){
+                                int old=saved.size();addFolder(group.getKey(),group.getValue());
+                                if(saved.size()>old)storedUrls.addAll(group.getValue().keySet());
+                            }
+                            output.keySet().retainAll(storedUrls);
+                        }else addFolder(title,output);
                         if(saved.size()>before){
                             seen.addAll(output.keySet());
                             boolean stored=prefs.edit().putStringSet(scope,seen).commit();
@@ -490,16 +508,16 @@ public class MainActivity extends Activity {
     }
     private LinkedHashMap<String,String> discoverStreams(String country) throws Exception {
         JSONArray channels=catalog("channels"), streams=catalog("streams"); Map<String,JSONObject> eligible=new LinkedHashMap<>();
-        for(int i=0;i<channels.length();i++){JSONObject ch=channels.optJSONObject(i);if(ch==null||ch.optBoolean("is_nsfw",true)||!ch.isNull("closed"))continue;if(!country.equals(ch.optString("country")))continue;eligible.put(ch.optString("id"),ch);}
+        for(int i=0;i<channels.length();i++){JSONObject ch=channels.optJSONObject(i);if(ch==null||ch.optBoolean("is_nsfw",true)||!ch.isNull("closed"))continue;if(!"*".equals(country)&&!country.equals(ch.optString("country")))continue;eligible.put(ch.optString("id"),ch);}
         LinkedHashMap<String,String> found=new LinkedHashMap<>();
-        for(int i=0;i<streams.length();i++){JSONObject st=streams.optJSONObject(i);if(st==null)continue;JSONObject ch=eligible.get(st.optString("channel"));if(ch==null)continue;String link=st.optString("url");try{URL u=new URL(link), site=new URL(ch.optString("website"));String host=site.getHost().toLowerCase(Locale.ROOT).replaceFirst("^www[.]", "");String h=u.getHost().toLowerCase(Locale.ROOT);if(!"https".equals(u.getProtocol())||u.getUserInfo()!=null||host.isEmpty()||!(h.equals(host)||h.endsWith("."+host)))continue;found.putIfAbsent(link,ch.optString("name"));}catch(Exception ignored){}}
+        for(int i=0;i<streams.length();i++){JSONObject st=streams.optJSONObject(i);if(st==null)continue;JSONObject ch=eligible.get(st.optString("channel"));if(ch==null)continue;String link=st.optString("url");try{URL u=new URL(link), site=new URL(ch.optString("website"));String host=site.getHost().toLowerCase(Locale.ROOT).replaceFirst("^www[.]", "");String h=u.getHost().toLowerCase(Locale.ROOT);if(!"https".equals(u.getProtocol())||u.getUserInfo()!=null||host.isEmpty()||!(h.equals(host)||h.endsWith("."+host)))continue;found.putIfAbsent(link,"*".equals(country)?new Locale("",ch.optString("country")).getDisplayCountry(new Locale("tr","TR"))+" | "+ch.optString("name"):ch.optString("name"));}catch(Exception ignored){}}
         // Independent discovery from public broadcaster pages, without guessing stream URLs.
         ArrayList<JSONObject> sites=new ArrayList<>(eligible.values());
         sites.sort(Comparator.comparing(ch -> ch.optString("name"), String.CASE_INSENSITIVE_ORDER));
         HashSet<String> visited=new HashSet<>();
         int attempts=0;
         for(JSONObject ch:sites){
-            if(attempts>=40)break;
+            if(attempts>=40 || "*".equals(country))break;
             try{
                 URL page=new URL(ch.optString("website"));
                 if(!"https".equalsIgnoreCase(page.getProtocol())||page.getUserInfo()!=null||!visited.add(page.getHost().toLowerCase(Locale.ROOT)))continue;
