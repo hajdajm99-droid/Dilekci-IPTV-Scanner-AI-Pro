@@ -24,7 +24,6 @@ public class MainActivity extends Activity {
     private TextView result;
     private String lastResearchReport="Henüz araştırma sonucu yok.";
     private final Handler timer = new Handler(Looper.getMainLooper());
-    private final LinkedHashMap<String,String> queue = new LinkedHashMap<>();
     private byte[] bounded(InputStream in,int limit) throws IOException {
         ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] b=new byte[8192];int n;
         while((n=in.read(b))!=-1){if(out.size()+n>limit)throw new IOException("Boyut sınırı");out.write(b,0,n);}return out.toByteArray();
@@ -149,9 +148,6 @@ public class MainActivity extends Activity {
                     }
                     if(channels.isEmpty()) throw new IOException("Kanal adresi bulunamadı.");
                     try(FileOutputStream file=openFileOutput("indirilen_liste.m3u",MODE_PRIVATE)) { file.write(bytes); }
-                    StringBuilder display=new StringBuilder("Bulunan benzersiz kanal: "+channels.size()+"\nListe uygulama içine kaydedildi.\nYayınlar henüz test edilmedi.\n\n");
-                    int i=0;
-                    for(String title:channels.values()) { display.append(++i).append(". ").append(title).append('\n'); }
                     runOnUiThread(()->{addFolder("M3U / Xtream",channels);download.setEnabled(true);countrySearch.setEnabled(true);});
                 } catch(Exception e) { runOnUiThread(()->{result.setText("Liste indirilemedi veya okunamadı. HTTPS adresini ve liste biçimini kontrol edin.");download.setEnabled(true);countrySearch.setEnabled(true);}); }
             }).start();
@@ -283,7 +279,7 @@ public class MainActivity extends Activity {
     }
     private void startScan(){
         if(ScanService.running){result.setText("Önce mevcut taramayı durdurun.");return;}
-        queue.clear(); for(String id:selected) if(saved.containsKey(id)) queue.putAll(saved.get(id));
+        LinkedHashMap<String,String> queue=new LinkedHashMap<>(); for(String id:selected) if(saved.containsKey(id)) queue.putAll(saved.get(id));
         if(queue.isEmpty()){status.setText("Önce yayın listesi yükleyin.");return;}
         if(!visible){status.setText("Taramayı başlatmak için uygulamayı açın.");return;}
         try (BufferedWriter out=new BufferedWriter(new OutputStreamWriter(openFileOutput("scan_queue.m3u",MODE_PRIVATE),StandardCharsets.UTF_8))){
@@ -292,6 +288,7 @@ public class MainActivity extends Activity {
                 out.write("#EXTINF:-1,"+e.getValue().replace('\n',' ').replace('\r',' ')+"\n"+e.getKey()+"\n");
             }
         }catch(Exception e){status.setText("Liste hazırlanamadı.");return;}
+        queue.clear();
         try{
             Intent i=new Intent(this,ScanService.class).setAction(ScanService.START);
             if(android.os.Build.VERSION.SDK_INT>=26)startForegroundService(i);else startService(i);
