@@ -23,8 +23,6 @@ public class MainActivity extends Activity {
     private TextView status;
     private TextView result;
     private String lastResearchReport="Henüz araştırma sonucu yok.";
-    private LinearLayout folders;
-    private ScrollView folderScroll;
     private final Handler timer = new Handler(Looper.getMainLooper());
     private final LinkedHashMap<String,String> queue = new LinkedHashMap<>();
     private byte[] bounded(InputStream in,int limit) throws IOException {
@@ -167,13 +165,9 @@ public class MainActivity extends Activity {
         Button merge=new Button(this); merge.setText("SEÇİLENLERİ BİRLEŞTİR"); addFixedButton(layout,merge); merge.setOnClickListener(v->mergeFolders());
         Button delete=new Button(this); delete.setText("SEÇİLENLERİ SİL"); addFixedButton(layout,delete); delete.setOnClickListener(v->deleteFolders());
         Button researchResults=new Button(this); researchResults.setText("ARAŞTIRMA SONUÇLARI"); addFixedButton(layout,researchResults); researchResults.setOnClickListener(v->showResearchResults());
-        LinearLayout folderHeader=new LinearLayout(this); folderHeader.setOrientation(LinearLayout.HORIZONTAL);
-        TextView folderTitle=new TextView(this); folderTitle.setText("KANAL KLASÖRLERİ"); folderTitle.setTextColor(Color.WHITE); folderTitle.setTextSize(12);
-        folderHeader.addView(folderTitle,new LinearLayout.LayoutParams(0,-1,1));
-        Button countryBrowser=new Button(this); countryBrowser.setText("ÜLKELER VE KANALLAR"); countryBrowser.setTextSize(12); countryBrowser.setPadding(0,0,0,0);
-        folderHeader.addView(countryBrowser,new LinearLayout.LayoutParams(0,-1,2)); layout.addView(folderHeader,new LinearLayout.LayoutParams(-1,dp(34)));
+        Button countryBrowser=new Button(this); countryBrowser.setText("ÜLKELER VE KANALLAR"); addFixedButton(layout,countryBrowser);
         countryBrowser.setOnClickListener(v->showCountryBrowser());
-        ScrollView scroll=new ScrollView(this); scroll.setFillViewport(true); scroll.setFocusable(true); LinearLayout contents=new LinearLayout(this); contents.setOrientation(LinearLayout.VERTICAL); contents.addView(result); folders=new LinearLayout(this); folders.setOrientation(LinearLayout.VERTICAL); contents.addView(folders); scroll.addView(contents,new ScrollView.LayoutParams(-1,-2)); folderScroll=scroll;
+        ScrollView scroll=new ScrollView(this); scroll.setFillViewport(true); scroll.setFocusable(true); scroll.addView(result,new ScrollView.LayoutParams(-1,-2));
         layout.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
         LinearLayout root=new LinearLayout(this); root.setOrientation(LinearLayout.HORIZONTAL); root.setBackgroundColor(Color.rgb(15,23,42));
         root.addView(layout,new LinearLayout.LayoutParams(0,-1, 4));
@@ -353,11 +347,9 @@ public class MainActivity extends Activity {
         saved.put(id,new LinkedHashMap<>(entries)); if(!persist()){saved.remove(id);result.setText("Klasör kaydedilemedi.");return;} selected.clear();selected.add(id);renderFolders();
     }
     private void renderFolders(){
-        folders.removeAllViews(); if(!storageOK)return; result.setText("Klasör: "+saved.size()+" | Seçilen: "+selected.size()+"\nTarama elle başlatılır.");
-        for(String id:saved.keySet()){
-            CheckBox cb=new CheckBox(this);cb.setTextColor(Color.WHITE);cb.setText(id+" ("+saved.get(id).size()+")");cb.setChecked(selected.contains(id));folders.addView(cb);cb.setOnCheckedChangeListener((v,checked)->{if(checked)selected.add(id);else selected.remove(id);result.setText("Klasör: "+saved.size()+" | Seçilen: "+selected.size());});
-            Button detail=new Button(this);detail.setText("KANALLARI GÖSTER");addFixedButton(folders,detail);detail.setOnClickListener(v->{StringBuilder names=new StringBuilder();int n=0;for(String name:saved.get(id).values()){if(n>=1000){names.append("…");break;}names.append(++n).append(". ").append(name).append('\n');}new android.app.AlertDialog.Builder(this).setTitle(id).setMessage(names.toString()).setPositiveButton("Kapat",null).show();});
-        }
+        if(!storageOK)return;
+        selected.retainAll(saved.keySet());
+        result.setText("Klasör: "+saved.size()+" | Seçilen: "+selected.size()+"\nListe seçimi: ÜLKELER VE KANALLAR");
     }
     private void mergeFolders(){
         if(selected.size()<2){result.setText("En az iki klasör seçin.");return;} LinkedHashMap<String,String> combined=new LinkedHashMap<>();for(String id:selected)if(saved.containsKey(id))combined.putAll(saved.get(id));addFolder("Birleştirilmiş liste",combined);
@@ -473,7 +465,7 @@ public class MainActivity extends Activity {
         for(String code:Locale.getISOCountries())for(String name:new String[]{new Locale("",code).getDisplayCountry(new Locale("tr","TR")),new Locale("",code).getDisplayCountry(Locale.ENGLISH)}){String key=normalize(name);if(key.length()>longest&&(" "+q.replaceAll("[^\\p{L}\\p{N}]+"," ")+" ").contains(" "+key+" ")){country=code;longest=key.length();}}
         return country;
     }
-    // Read-only country browser: never modifies stored folders or scan selection.
+    // Country browser: selection uses original folder IDs; stored channels are unchanged.
     private void browserFocus(android.view.View view,boolean focused){
         android.graphics.drawable.GradientDrawable bg=new android.graphics.drawable.GradientDrawable();
         bg.setColor(Color.rgb(30,41,59)); bg.setCornerRadius(dp(5));
@@ -484,11 +476,13 @@ public class MainActivity extends Activity {
         Locale tr=new Locale("tr","TR");
         java.text.Collator collator=java.text.Collator.getInstance(tr);
         Map<String,LinkedHashMap<String,String>> groups=new TreeMap<>((a,b)->{int c=collator.compare(a,b);return c!=0?c:a.compareTo(b);});
+        Map<String,ArrayList<String>> groupIds=new HashMap<>();
         Map<String,String> codes=new HashMap<>();
         for(String code:Locale.getISOCountries())codes.put(new Locale("",code).getDisplayCountry(tr),code);
         for(Map.Entry<String,LinkedHashMap<String,String>> entry:saved.entrySet()){
             String label=entry.getKey().replaceFirst(" - [0-9]{2}\\.[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} - [0-9a-fA-F]{8}$", "");
             if(label.startsWith("Ülke: "))label=label.substring(6);
+            groupIds.computeIfAbsent(label,k->new ArrayList<>()).add(entry.getKey());
             LinkedHashMap<String,String> group=groups.computeIfAbsent(label,k->new LinkedHashMap<>());
             for(Map.Entry<String,String> channel:entry.getValue().entrySet())group.putIfAbsent(channel.getKey(),channel.getValue());
         }
@@ -499,7 +493,22 @@ public class MainActivity extends Activity {
         LinearLayout left=new LinearLayout(this);left.setOrientation(LinearLayout.VERTICAL);body.addView(left,new LinearLayout.LayoutParams(0,-1,2));
         addText(left,"ÜLKELER / LİSTELER",14);
         ListView list=new ListView(this);list.setChoiceMode(ListView.CHOICE_MODE_SINGLE);list.setFocusable(true);list.setFocusableInTouchMode(true);
-        list.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_list_item_activated_1,rows));left.addView(list,new LinearLayout.LayoutParams(-1,0,1));
+        ArrayAdapter<String> adapter=new ArrayAdapter<String>(this,android.R.layout.simple_list_item_1,rows){
+            @Override public android.view.View getView(int position,android.view.View convertView,android.view.ViewGroup parent){
+                TextView row=(TextView)super.getView(position,convertView,parent);
+                ArrayList<String> ids=groupIds.get(labels.get(position)); int count=0;
+                for(String id:ids)if(selected.contains(id))count++;
+                row.setText(rows.get(position)+"  ["+count+"/"+ids.size()+" seçili]");
+                row.setTextColor(Color.WHITE);row.setTextSize(14);
+                row.setBackgroundColor(Color.rgb(30,41,59));
+                return row;
+            }
+        };
+        list.setAdapter(adapter);left.addView(list,new LinearLayout.LayoutParams(-1,0,1));
+        android.graphics.drawable.GradientDrawable selector=new android.graphics.drawable.GradientDrawable();
+        selector.setColor(Color.TRANSPARENT);selector.setStroke(dp(3),Color.YELLOW);selector.setCornerRadius(dp(4));
+        list.setSelector(selector);list.setDrawSelectorOnTop(true);
+        addText(left,"OK: Liste seçimi | →: Kanallar",12);
         LinearLayout right=new LinearLayout(this);right.setOrientation(LinearLayout.VERTICAL);right.setPadding(dp(8),0,0,0);body.addView(right,new LinearLayout.LayoutParams(0,-1,3));
         TextView heading=addText(right,"KANALLAR",14);
         ScrollView scroll=new ScrollView(this);scroll.setFocusable(true);scroll.setFocusableInTouchMode(true);right.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
@@ -507,7 +516,17 @@ public class MainActivity extends Activity {
         final int[] current={0};
         java.util.function.IntConsumer display=index->{if(index<0||index>=labels.size())return;current[0]=index;String label=labels.get(index);Map<String,String> channels=groups.get(label);heading.setText(label+" — "+channels.size()+" kayıt");StringBuilder text=new StringBuilder();int n=0;for(String name:channels.values())text.append(++n).append(". ").append(name).append('\n');names.setText(text.toString());scroll.scrollTo(0,0);list.setItemChecked(index,true);};
         list.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){public void onItemSelected(android.widget.AdapterView<?> parent,android.view.View view,int position,long id){display.accept(position);}public void onNothingSelected(android.widget.AdapterView<?> parent){}});
-        list.setOnItemClickListener((parent,view,position,id)->{display.accept(position);scroll.requestFocus();});
+        list.setOnItemClickListener((parent,view,position,id)->{
+            display.accept(position);
+            ArrayList<String> ids=groupIds.get(labels.get(position));
+            String[] titles=new String[ids.size()];boolean[] checks=new boolean[ids.size()];
+            for(int i=0;i<ids.size();i++){String folderId=ids.get(i);titles[i]=folderId+" ("+saved.get(folderId).size()+")";checks[i]=selected.contains(folderId);}
+            new android.app.AlertDialog.Builder(this).setTitle(labels.get(position)+" — Liste seçimi")
+                .setMultiChoiceItems(titles,checks,(d,which,checked)->checks[which]=checked)
+                .setNegativeButton("İptal",null)
+                .setPositiveButton("Uygula",(d,w)->{for(int i=0;i<ids.size();i++){if(checks[i])selected.add(ids.get(i));else selected.remove(ids.get(i));}renderFolders();adapter.notifyDataSetChanged();})
+                .show();
+        });
         android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this).setTitle("ÜLKELER VE KANALLAR").setView(body).setPositiveButton("Kapat",null).create();dialog.show();
         if(dialog.getWindow()!=null)dialog.getWindow().setLayout((int)(getResources().getDisplayMetrics().widthPixels*.88f),(int)(getResources().getDisplayMetrics().heightPixels*.82f));
         Button close=dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE);close.setFocusable(true);close.setFocusableInTouchMode(true);close.setTextColor(Color.WHITE);
