@@ -38,6 +38,7 @@ public class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        loadAiSettings();
         LinearLayout layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
         layout.setPadding(dp(8),dp(6),dp(8),dp(6));
@@ -355,22 +356,54 @@ public class MainActivity extends Activity {
     }
     // PocketPal: only the configured local endpoint; never follow redirects.
     private static final String AI_BASE="http://192.168.1.100:8080";
-    private volatile String aiKey=""; // session only, never written to disk
+    private volatile String aiKey="";
+    private static final String AI_ALIAS="pocketpal_api_v10";
+    private android.content.SharedPreferences aiPrefs(){return getSharedPreferences("pocketpal_settings_v10",MODE_PRIVATE);}
+    private javax.crypto.SecretKey aiStorageKey(boolean create) throws Exception {
+        java.security.KeyStore ks=java.security.KeyStore.getInstance("AndroidKeyStore");ks.load(null);
+        java.security.Key existing=ks.getKey(AI_ALIAS,null);
+        if(existing instanceof javax.crypto.SecretKey)return (javax.crypto.SecretKey)existing;
+        if(!create)throw new IOException("Anahtar bulunamadı");
+        javax.crypto.KeyGenerator gen=javax.crypto.KeyGenerator.getInstance("AES","AndroidKeyStore");
+        gen.init(new android.security.keystore.KeyGenParameterSpec.Builder(AI_ALIAS,
+            android.security.keystore.KeyProperties.PURPOSE_ENCRYPT|android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE).build());
+        return gen.generateKey();
+    }
+    private void loadAiSettings(){
+        try{
+            String encrypted=aiPrefs().getString("secret","");
+            if(encrypted.isEmpty()||!AI_BASE.equals(aiPrefs().getString("base","")))return;
+            javax.crypto.Cipher cipher=javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(javax.crypto.Cipher.DECRYPT_MODE,aiStorageKey(false),new javax.crypto.spec.GCMParameterSpec(128,android.util.Base64.decode(aiPrefs().getString("iv",""),android.util.Base64.NO_WRAP)));
+            aiKey=new String(cipher.doFinal(android.util.Base64.decode(encrypted,android.util.Base64.NO_WRAP)),StandardCharsets.UTF_8);
+        }catch(Exception e){aiKey="";Toast.makeText(this,"AI anahtarı okunamadı; yeniden girin.",Toast.LENGTH_LONG).show();}
+    }
+    private boolean saveAiSettings(String secret){
+        try{
+            javax.crypto.Cipher cipher=javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE,aiStorageKey(true));
+            String encrypted=android.util.Base64.encodeToString(cipher.doFinal(secret.getBytes(StandardCharsets.UTF_8)),android.util.Base64.NO_WRAP);
+            return aiPrefs().edit().putString("base",AI_BASE).putString("secret",encrypted).putString("iv",android.util.Base64.encodeToString(cipher.getIV(),android.util.Base64.NO_WRAP)).commit();
+        }catch(Exception e){return false;}
+    }
     private void showAiSettings(){
         LinearLayout fields=new LinearLayout(this); fields.setOrientation(LinearLayout.VERTICAL);
-        EditText server=new EditText(this);server.setSingleLine(true);server.setText(AI_BASE);fields.addView(server);
+        EditText server=new EditText(this);server.setSingleLine(true);server.setText(AI_BASE);server.setEnabled(false);fields.addView(server);
         EditText key=new EditText(this);key.setSingleLine(true);key.setInputType(129);key.setHint("PocketPal API anahtarı");key.setText(aiKey);fields.addView(key);
         new android.app.AlertDialog.Builder(this).setTitle("AI AYARLARI")
-            .setMessage("Yalnızca güvenilir ev Wi-Fi ağı. HTTP şifreli değildir. Anahtar uygulama kapanınca unutulur.")
+            .setMessage("Yalnızca güvenilir ev Wi-Fi ağı. HTTP şifreli değildir. Anahtar cihazda şifreli saklanır. AI kapat seçeneği kayıtlı anahtarı siler.")
             .setView(fields).setNegativeButton("İptal",null)
-            .setNeutralButton("AI kapat",(d,w)->{aiKey="";result.setText("Normal arama etkin.");})
+            .setNeutralButton("AI kapat",(d,w)->{if(aiPrefs().edit().clear().commit()){aiKey="";result.setText("Normal arama etkin. AI anahtarı silindi.");}else result.setText("AI ayarı silinemedi.");})
             .setPositiveButton("Bağlantıyı test et",(d,w)->{
                 String base=server.getText().toString().trim().replaceAll("/+$", "");
                 String secret=key.getText().toString().trim();
                 if(!AI_BASE.equals(base)||secret.isEmpty()||secret.length()>512||secret.contains("\n")||secret.contains("\r")){
                     result.setText("Yerel sunucu adresini ve API anahtarını kontrol edin.");return;
                 }
-                aiKey=secret;result.setText("AI bağlantısı test ediliyor...");
+                if(!saveAiSettings(secret)){result.setText("AI anahtarı güvenli şekilde kaydedilemedi.");return;}
+                aiKey=secret;result.setText("AI ayarları kaydedildi. Bağlantı test ediliyor...");
                 new Thread(()->{
                     String report;
                     try {
