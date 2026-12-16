@@ -26,6 +26,8 @@ public class PlayerService extends Service {
     private int token;
     private int generation;
     private boolean active;
+    private long playDeadline;
+    private String errorDetail = "";
 
     private volatile long deadline;
     private volatile boolean destroyed;
@@ -125,15 +127,15 @@ public class PlayerService extends Service {
                         ? preview : null);
             }
 
-        } catch (Exception ignored) {
-
+        } catch (Exception e) {
+            android.util.Log.w("DilekciPlayer", "Preview: " + e.getClass().getSimpleName());
         } finally {
             if (old != null && old != preview) {
                 old.release();
             }
 
             if (active) {
-                arm(65000);
+                deadline = playDeadline;
             } else {
                 disarm();
             }
@@ -145,7 +147,9 @@ public class PlayerService extends Service {
         final int g = ++generation;
 
         active = true;
+        errorDetail = "";
         arm(65000);
+        playDeadline = deadline;
 
         try {
             data.setClassLoader(
@@ -170,6 +174,7 @@ public class PlayerService extends Service {
             }
 
             player.setOnErrorListener((p, w, e) -> {
+                errorDetail = "MediaPlayer what=" + w + " extra=" + e;
                 finish(g, "error", 0, 0);
                 return true;
             });
@@ -185,6 +190,7 @@ public class PlayerService extends Service {
                     sample(g, 0, -1, 0);
 
                 } catch (Exception e) {
+                    errorDetail = e.getClass().getSimpleName();
                     finish(g, "error", 0, 0);
                 }
             });
@@ -196,6 +202,7 @@ public class PlayerService extends Service {
                 60000);
 
         } catch (Exception e) {
+            errorDetail = e.getClass().getSimpleName();
             finish(g, "error", 0, 0);
         }
     }
@@ -252,6 +259,7 @@ public class PlayerService extends Service {
                     bad);
 
             } catch (Exception e) {
+                errorDetail = e.getClass().getSimpleName();
                 finish(g, "error", 0, 0);
             }
 
@@ -276,6 +284,8 @@ public class PlayerService extends Service {
         Bundle data = new Bundle();
 
         data.putString("result", result);
+        data.putString("detail", errorDetail);
+        if (!errorDetail.isEmpty()) android.util.Log.w("DilekciPlayer", errorDetail);
         data.putInt("width", width);
         data.putInt("height", height);
 
