@@ -3,7 +3,6 @@ package com.dilekci.scanner.ai.pro;
 import android.app.*;
 import android.content.*;
 import android.os.*;
-import android.media.MediaPlayer;
 import android.net.Uri;
 import android.view.Surface;
 import java.util.*;
@@ -20,19 +19,49 @@ public class ScanService extends Service {
     private HandlerThread worker;
     private Handler handler;
     private volatile boolean destroyed;
-    private volatile String stage="Bekleme";
-    private volatile long stageSince=SystemClock.elapsedRealtime();
-    private volatile boolean stopRequested;
-    private final Handler monitor=new Handler(Looper.getMainLooper());
-    private void stage(String value){stageSince=SystemClock.elapsedRealtime();stage=value;}
-    private final Runnable watchdog=new Runnable(){public void run(){
-        if(destroyed)return;
-        long seconds=(SystemClock.elapsedRealtime()-stageSince)/1000;
-        if(running && seconds>=65){
-            status="V3 teşhis: "+stage+" | "+seconds+" sn | "+(stopRequested?"Durdurma bekliyor":"İşlem yanıt vermiyor");
-        }
-        monitor.postDelayed(this,1000);
-    }};
+    private Messenger remote;
+    private ServiceConnection connection;
+    private boolean inFlight;
+    private int recoveries, connectionFailures;
+    private final Runnable deadline = () -> recover("Oynatıcı zaman aşımı");
+    private Messenger replies;
+
+    private void connect(){
+        if(!running || destroyed || connection!=null)return;
+        ServiceConnection c=new ServiceConnection(){
+            public void onServiceConnected(ComponentName n, IBinder binder){
+                handler.post(()->{if(connection!=this || !running)return;
+                    handler.removeCallbacks(deadline); remote=new Messenger(binder);
+                    connectionFailures=0; next();});
+            }
+            public void onServiceDisconnected(ComponentName n){handler.post(()->{if(connection==this)recover("Oynatıcı yeniden başlatılıyor");});}
+            public void onBindingDied(ComponentName n){onServiceDisconnected(n);}
+            public void onNullBinding(ComponentName n){onServiceDisconnected(n);}
+        };
+        connection=c;
+        try{if(!bindService(new Intent(this,PlayerService.class),c,Context.BIND_AUTO_CREATE)){connection=null;recover("Bağlantı kurulamadı");return;}}
+        catch(Exception e){connection=null;recover("Bağlantı kurulamadı");return;}
+        handler.postDelayed(deadline,15000);
+    }
+    private void disconnect(){
+        handler.removeCallbacks(deadline);
+        ServiceConnection c=connection;connection=null;remote=null;
+        if(c!=null)try{unbindService(c);}catch(Exception ignored){}
+    }
+    private void recover(String reason){
+        if(!running||destroyed)return;
+        boolean had=inFlight;inFlight=false;token++;disconnect();
+        if(had){failed++;timedOut++;recoveries++;index++;currentUrl=null;currentName=null;}
+        else if(++connectionFailures>=3){end("Oynatıcı bağlantısı kurulamadı."+counters());return;}
+        update(reason+" | "+index+"/"+total+counters());
+        handler.postDelayed(this::connect,1500);
+    }
+    private boolean receive(Message msg){
+        if(msg.what!=PlayerService.RESULT)return false;
+        if(!running||!inFlight||msg.arg1!=token)return true;
+        Bundle data=msg.getData();String result=data.getString("result", "error");
+        finish(result,data.getInt("width"),data.getInt("height"));return true;
+    }
     private final LinkedHashMap<String,String> queue=new LinkedHashMap<>();
     private final LinkedHashMap<String,String> passed=new LinkedHashMap<>();
     private final Map<String,String> bestUrl=new HashMap<>();
@@ -45,19 +74,21 @@ public class ScanService extends Service {
     }
     private int total;
     private String currentUrl, currentName;
-    private MediaPlayer player;
     private int index, token, failed, lowQuality, stalled, timedOut, saveErrors;
-    private String counters(){return " | Başarılı: "+passed.size()+" | Hata: "+failed+" | Tekrarlanan: "+duplicates+" | Düşük kalite: "+lowQuality+" | Takılan: "+stalled+" | Zaman aşımı: "+timedOut+" | Kayıt hatası: "+saveErrors;}
+    private String counters(){return " | Başarılı: "+passed.size()+" | Hata: "+failed+" | Tekrarlanan: "+duplicates+" | Düşük kalite: "+lowQuality+" | Takılan: "+stalled+" | Zaman aşımı: "+timedOut+" | Kayıt hatası: "+saveErrors+" | Kurtarma: "+recoveries;}
     private Uri exportUri;
     private String exportName;
     public static void setPreview(Surface s){
-        surface=s;
-        ScanService service=instance;
-        if(service!=null && service.handler!=null) service.handler.post(()->{
-            if(service.player!=null && !service.destroyed)try{Surface latest=surface; service.player.setSurface(latest!=null&&latest.isValid()?latest:null);}catch(Exception ignored){}
-        });
+        surface=s;ScanService service=instance;
+        if(service!=null&&service.handler!=null)service.handler.post(service::sendPreview);
     }
-    @Override public void onCreate(){super.onCreate();worker=new HandlerThread("DilekciScan", android.os.Process.THREAD_PRIORITY_BACKGROUND);worker.start();handler=new Handler(worker.getLooper());instance=this;monitor.post(watchdog);
+    private void sendPreview(){
+        if(remote==null||!inFlight||!running)return;
+        Message m=Message.obtain(null,PlayerService.PREVIEW);Bundle b=new Bundle();
+        Surface p=surface;b.putParcelable("surface",p!=null&&p.isValid()?p:null);m.setData(b);
+        try{remote.send(m);}catch(Exception e){recover("Önizleme bağlantısı kesildi");}
+    }
+    @Override public void onCreate(){super.onCreate();worker=new HandlerThread("DilekciScan",android.os.Process.THREAD_PRIORITY_BACKGROUND);worker.start();handler=new Handler(worker.getLooper());replies=new Messenger(new Handler(worker.getLooper(),this::receive));instance=this;
         if(Build.VERSION.SDK_INT>=26)getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel("scan","Kanal tarama",NotificationManager.IMPORTANCE_LOW));
     }
     private Notification notification(){
@@ -68,65 +99,46 @@ public class ScanService extends Service {
     }
     private void update(String s){status=s;getSystemService(NotificationManager.class).notify(71,notification());}
     @Override public int onStartCommand(Intent intent,int flags,int id){
-        if(intent==null||STOP.equals(intent.getAction())){stopRequested=true;handler.post(()->end("Tarama durduruldu."+counters()));return START_NOT_STICKY;}
+        if(intent==null||STOP.equals(intent.getAction())){handler.post(()->end("Tarama durduruldu."+counters()));return START_NOT_STICKY;}
         if(!START.equals(intent.getAction()))return START_NOT_STICKY;
         if(running)return START_NOT_STICKY;
-        stopRequested=false;stage("Liste hazırlama");running=true;status="Liste hazırlanıyor";startForeground(71,notification());
+        running=true;status="Liste hazırlanıyor";startForeground(71,notification());
         handler.post(this::begin);return START_NOT_STICKY;
     }
     private void begin(){
         if(destroyed||!running)return;
-        release();token++;
+        token++;disconnect();inFlight=false;recoveries=connectionFailures=0;
         queue.clear();passed.clear();bestUrl.clear();bestQuality.clear();index=0;duplicates=0;failed=lowQuality=stalled=timedOut=saveErrors=0;exportUri=null;exportName="DILEKCI_BASARILI_"+System.currentTimeMillis()+".m3u";
         try(BufferedReader r=new BufferedReader(new InputStreamReader(openFileInput("scan_queue.m3u"),StandardCharsets.UTF_8))){String line,name="Kanal";while((line=r.readLine())!=null){if(line.startsWith("#EXTINF:")){int c=line.indexOf(',');name=c>=0?line.substring(c+1):"Kanal";}else if(line.startsWith("https://")||line.startsWith("http://")){queue.putIfAbsent(line,name);name="Kanal";}}}catch(Exception e){end("Liste okunamadı");return;}
-        total=queue.size();next();
+        total=queue.size();if(total==0){end("Liste boş");return;}connect();
     }
     private void next(){
-        release();
-        if(!running||destroyed)return;
+        if(!running||destroyed||inFlight)return;
         if(index>=total){end("Bitti: "+index+"/"+total+counters());return;}
+        if(remote==null){connect();return;}
         Iterator<Map.Entry<String,String>> pending=queue.entrySet().iterator();
-        Map.Entry<String,String> entry=pending.next();
-        currentUrl=entry.getKey();currentName=entry.getValue();pending.remove();
-        final int t=++token;String url=currentUrl;update("Test: "+currentName+" | "+(index+1)+"/"+total+counters());
-        try{stage("MediaPlayer oluşturma");player=new MediaPlayer();stage("setDataSource");player.setDataSource(this,Uri.parse(url));stage("Oynatıcı ayarları");player.setVolume(0,0);player.setWakeMode(this,PowerManager.PARTIAL_WAKE_LOCK);Surface preview=surface;if(preview!=null&&preview.isValid())player.setSurface(preview);
-            player.setOnErrorListener((p,w,e)->{finish(t,false);return true;});player.setOnCompletionListener(p->finish(t,false));
-            player.setOnPreparedListener(p->{if(t!=token)return;try{stage("start");p.start();sample(t,0,-1,0);}catch(Exception e){finish(t,false);}});
-            stage("prepareAsync");player.prepareAsync();stage("Hazırlanma bekleniyor");handler.postDelayed(()->{if(t==token&&running){timedOut++;finish(t,false);}},60000);
-        }catch(Exception e){finish(t,false);}
+        if(!pending.hasNext()){end("Liste tamamlandı."+counters());return;}
+        Map.Entry<String,String> entry=pending.next();currentUrl=entry.getKey();currentName=entry.getValue();pending.remove();
+        inFlight=true;int t=++token;
+        update("Test: "+currentName+" | "+(index+1)+"/"+total+counters());
+        Message m=Message.obtain(null,PlayerService.PLAY);m.arg1=t;m.replyTo=replies;
+        Bundle b=new Bundle();b.putString("url",currentUrl);Surface p=surface;b.putParcelable("surface",p!=null&&p.isValid()?p:null);m.setData(b);
+        handler.removeCallbacks(deadline);handler.postDelayed(deadline,85000);
+        try{remote.send(m);}catch(Exception e){recover("Oynatıcı bağlantısı kesildi");}
     }
-    private void sample(int t,int count,int last,int misses){
-        handler.postDelayed(()->{
-            if(t!=token||!running||player==null)return;
-            try{
-                stage("getCurrentPosition");int pos=player.getCurrentPosition();
-                stage("isPlaying");boolean moving=player.isPlaying()&&(last<0||pos>last);
-                int bad=moving?0:misses+1;
-                if(bad>=3){stalled++;finish(t,false);return;}
-                stage("getVideoHeight");int height=player.getVideoHeight();
-                if(count>=3&&height>0&&height<720){lowQuality++;finish(t,false);return;}
-                if(count>=14&&moving&&height>=720){finish(t,true);return;}
-                sample(t,moving?count+1:0,pos,bad);
-            }catch(Exception e){finish(t,false);}
-        },2000);
-    }
-    private void finish(int t,boolean ok){
-        if(t!=token||!running)return;
-        token++;
-        if(ok){
-            String u=currentUrl, name=currentName, key=channelKey(name,u);
-            stage("Kalite ölçümü");long quality=(long)player.getVideoHeight()*100000L+player.getVideoWidth();
+    private void finish(String result,int width,int height){
+        handler.removeCallbacks(deadline);inFlight=false;token++;
+        if("ok".equals(result)&&height>=720){
+            String u=currentUrl,name=currentName,key=channelKey(name,u);long quality=(long)height*100000L+width;
             String previous=bestUrl.get(key);
             if(previous!=null){duplicates++;failed++;}
             if(previous==null||quality>bestQuality.get(key)){
                 if(previous!=null)passed.remove(previous);
                 passed.put(u,name);bestUrl.put(key,u);bestQuality.put(key,quality);
-                release();
-                try{stage("M3U kayıt");save();}catch(Exception e){saveErrors++;}
+                try{save();}catch(Exception e){saveErrors++;}
             }
-        }
-        else failed++;
-        release();currentUrl=null;currentName=null;index++;handler.postDelayed(this::next,250);
+        }else{failed++;if("low".equals(result))lowQuality++;if("stalled".equals(result))stalled++;if("timeout".equals(result))timedOut++;}
+        currentUrl=null;currentName=null;index++;handler.postDelayed(this::next,250);
     }
     private void save()throws IOException{
         if(Build.VERSION.SDK_INT>=29){if(exportUri==null){ContentValues v=new ContentValues();v.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,exportName);v.put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"audio/x-mpegurl");v.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,Environment.DIRECTORY_DOWNLOADS);exportUri=getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,v);}if(exportUri==null)throw new IOException();try(OutputStream o=getContentResolver().openOutputStream(exportUri,"wt")){if(o==null)throw new IOException();writePassed(o);}}
@@ -140,12 +152,14 @@ public class ScanService extends Service {
         }
         writer.flush();
     }
-    private void release(){if(player!=null){MediaPlayer old=player;player=null;stage("Dinleyicileri kaldırma");try{old.setOnPreparedListener(null);old.setOnErrorListener(null);old.setOnCompletionListener(null);}catch(Exception ignored){}try{stage("release");old.release();stage("Oynatıcı kapandı");}catch(Exception ignored){}}}
-    private void end(String s){running=false;token++;handler.removeCallbacksAndMessages(null);release();queue.clear();passed.clear();bestUrl.clear();bestQuality.clear();currentUrl=null;currentName=null;status=s;stopForeground(true);stopSelf();}
+    private void end(String s){
+        running=false;token++;inFlight=false;handler.removeCallbacksAndMessages(null);
+        if(remote!=null)try{remote.send(Message.obtain(null,PlayerService.STOP));}catch(Exception ignored){}
+        disconnect();queue.clear();passed.clear();bestUrl.clear();bestQuality.clear();currentUrl=null;currentName=null;status=s;stopForeground(true);stopSelf();
+    }
     @Override public void onDestroy(){
-        destroyed=true;monitor.removeCallbacks(watchdog);running=false;if(instance==this)instance=null;
-        handler.post(()->{token++;handler.removeCallbacksAndMessages(null);release();queue.clear();passed.clear();bestUrl.clear();bestQuality.clear();currentUrl=null;currentName=null;worker.quitSafely();});
-        super.onDestroy();
+        destroyed=true;running=false;if(instance==this)instance=null;
+        handler.post(()->{token++;inFlight=false;handler.removeCallbacksAndMessages(null);disconnect();queue.clear();passed.clear();bestUrl.clear();bestQuality.clear();worker.quitSafely();});super.onDestroy();
     }
     @Override public IBinder onBind(Intent i){return null;}
 }
