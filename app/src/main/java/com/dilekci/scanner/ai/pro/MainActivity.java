@@ -633,32 +633,43 @@ public class MainActivity extends Activity {
         int limit=Math.min(250,size), attempts=0;
         long deadline=android.os.SystemClock.elapsedRealtime()+180000L;
         Set<String> visitedCountries=new HashSet<>();
+        Set<String> previous=new HashSet<>(progress.getStringSet("visited_sites_"+country,Collections.emptySet()));
+        Set<String> history=new HashSet<>(previous);
+        int ok=0,failed=0,fresh=0;
         for(int offset=0;offset<limit;offset++){
             if(isDestroyed()||isFinishing()||android.os.SystemClock.elapsedRealtime()>=deadline)break;
             JSONObject ch=sites.get((start+offset)%size);
-            visitedCountries.add(ch.optString("country"));
-            final int nations=visitedCountries.size();
-            final int checked=++attempts;
-            runOnUiThread(()->{if(!isDestroyed()&&!isFinishing())result.setText("Yayıncı kaynakları: "+checked+" / "+limit+" | Ülke: "+nations+" / "+byCountry.size()+" | Toplam aday: "+size);});
+            String nation=ch.optString("country");
+            String site=ch.optString("website");
+            String nationName=new Locale("",nation).getDisplayCountry(new Locale("tr","TR"));
+            visitedCountries.add(nation);
+            if(history.add(site))fresh++;
+            final int checked=++attempts, nations=visitedCountries.size(), newSites=fresh, successes=ok, failures=failed;
+            final String displaySite;
+            try { displaySite=new URL(site).getHost(); } catch(Exception e){ throw new IOException("Geçersiz yayıncı adresi",e); }
+            runOnUiThread(()->{if(!isDestroyed()&&!isFinishing())result.setText("Yayıncı: "+ch.optString("name")+" | "+nationName+" | "+displaySite+"\nKaynak: "+checked+"/"+limit+" | Farklı ülke: "+nations+"/"+byCountry.size()+"\nAna katalog site adayı: "+size+" | Başlangıç: "+start+" | Yeni denenen: "+newSites+" | Önceden denenen: "+(checked-newSites)+" | HTML başarılı: "+successes+" | Diğer: "+failures);});
             try{
-                URL page=new URL(ch.optString("website"));
+                URL page=new URL(site);
                 String name=ch.optString("name");
-                if("*".equals(country))name=new Locale("",ch.optString("country")).getDisplayCountry(new Locale("tr","TR"))+" | "+name;
-                discoverOfficialPage(page,name,found);
-            }catch(Exception ignored){}
+                if("*".equals(country))name=nationName+" | "+name;
+                if(discoverOfficialPage(page,name,found))ok++;else failed++;
+            }catch(Exception ignored){failed++;}
         }
-        if(size>0)progress.edit().putInt(cursorKey,(start+attempts)%size).commit();
+        int next=size==0?0:(start+attempts)%size;
+        boolean stored=progress.edit().putInt(cursorKey,next).putStringSet("visited_sites_"+country,history).commit();
+        String reason=attempts>=limit?"Parti tamamlandı":(isDestroyed()||isFinishing()?"Ekran kapandı":"180 saniye süre sınırı");
         discoverExtraCatalogs(country,found);
         extraCatalogReport+=discoverPublisherMetadata(country);
+        extraCatalogReport+="\nAna katalog site adayı: "+size+" | Denenen: "+attempts+" | Farklı ülke: "+visitedCountries.size()+" | Yeni denenen: "+fresh+" | Önceden denenen: "+(attempts-fresh)+" | HTML başarılı: "+ok+" | Diğer: "+failed+" | Başlangıç: "+start+" | Sonraki: "+next+" | Bitiş: "+reason+(stored?"":" | Geçmiş kaydedilemedi");
         return found;
     }
-    private void discoverOfficialPage(URL page,String name,LinkedHashMap<String,String> found) throws Exception {
+    private boolean discoverOfficialPage(URL page,String name,LinkedHashMap<String,String> found) throws Exception {
         HttpsURLConnection c=(HttpsURLConnection)page.openConnection();
         c.setInstanceFollowRedirects(false);c.setUseCaches(false);
         c.setConnectTimeout(3500);c.setReadTimeout(3500);
         try{
-            if(c.getResponseCode()!=200)return;
-            String type=c.getContentType();if(type==null||!type.toLowerCase(Locale.ROOT).contains("text/html"))return;
+            if(c.getResponseCode()!=200)return false;
+            String type=c.getContentType();if(type==null||!type.toLowerCase(Locale.ROOT).contains("text/html"))return false;
             String html;
             try(InputStream in=c.getInputStream()){html=new String(bounded(in,1024*1024),StandardCharsets.UTF_8);}
             // Only explicit public HTTPS HLS links on the broadcaster's own domain.
@@ -670,6 +681,7 @@ public class MainActivity extends Activity {
                 if(u.getUserInfo()!=null||host.isEmpty()||!(h.equals(host)||h.endsWith("."+host)))continue;
                 found.putIfAbsent(u.toExternalForm(),name);count++;
             }
+            return true;
         }finally{c.disconnect();}
     }
     private int dp(int value){return Math.round(value*getResources().getDisplayMetrics().density);}
