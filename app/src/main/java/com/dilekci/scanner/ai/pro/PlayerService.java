@@ -1,5 +1,6 @@
 package com.dilekci.scanner.ai.pro;
 
+import android.app.Application;
 import android.app.Service;
 import android.content.Intent;
 import android.media.MediaPlayer;
@@ -18,27 +19,79 @@ public class PlayerService extends Service {
     private Handler handler;
     private Messenger messenger;
     private Messenger client;
+
     private MediaPlayer player;
+    private Surface preview;
+
     private int token;
     private int generation;
     private boolean active;
 
+    private volatile long deadline;
+    private volatile boolean destroyed;
+
+    private final Handler watchdog =
+        new Handler(Looper.getMainLooper());
+
+    private final Runnable guard = new Runnable() {
+        @Override
+        public void run() {
+            if (destroyed) return;
+
+            long limit = deadline;
+
+            if (limit != 0 &&
+                SystemClock.elapsedRealtime() >= limit) {
+
+                if (Build.VERSION.SDK_INT >= 28 &&
+                    (getPackageName() + ":player")
+                    .equals(Application.getProcessName())) {
+
+                    android.os.Process.killProcess(
+                        android.os.Process.myPid());
+                    return;
+                }
+            }
+
+            watchdog.postDelayed(this, 500);
+        }
+    };
+
+    private void arm(long milliseconds) {
+        deadline = SystemClock.elapsedRealtime()
+            + milliseconds;
+    }
+
+    private void disarm() {
+        deadline = 0;
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
+
         worker = new HandlerThread("DilekciPlayer");
         worker.start();
-        handler = new Handler(worker.getLooper(),
-            this::receive);
+
+        handler = new Handler(
+            worker.getLooper(), this::receive);
+
         messenger = new Messenger(handler);
+
+        watchdog.post(guard);
     }
 
     private boolean receive(Message msg) {
+        if (destroyed) return true;
+
         switch (msg.what) {
+
             case PLAY:
                 release();
+
                 client = msg.replyTo;
                 token = msg.arg1;
+
                 play(msg.getData());
                 return true;
 
@@ -47,15 +100,7 @@ public class PlayerService extends Service {
                 return true;
 
             case PREVIEW:
-                try {
-                    Surface s = msg.getData()
-                        .getParcelable("surface");
-                    if (player != null) {
-                        player.setSurface(
-                            s != null && s.isValid()
-                                ? s : null);
-                    }
-                } catch (Exception ignored) {}
+                changePreview(msg.getData());
                 return true;
 
             default:
@@ -63,20 +108,65 @@ public class PlayerService extends Service {
         }
     }
 
-    private void play(Bundle data) {
-        final int g = ++generation;
-        active = true;
+    private void changePreview(Bundle data) {
+        Surface old = preview;
 
         try {
+            data.setClassLoader(
+                Surface.class.getClassLoader());
+
+            preview = data.getParcelable("surface");
+
+            if (player != null) {
+                arm(10000);
+
+                player.setSurface(
+                    preview != null && preview.isValid()
+                        ? preview : null);
+            }
+
+        } catch (Exception ignored) {
+
+        } finally {
+            if (old != null && old != preview) {
+                old.release();
+            }
+
+            if (active) {
+                arm(65000);
+            } else {
+                disarm();
+            }
+        }
+    }
+
+    private void play(Bundle data) {
+
+        final int g = ++generation;
+
+        active = true;
+        arm(65000);
+
+        try {
+            data.setClassLoader(
+                Surface.class.getClassLoader());
+
+            preview = data.getParcelable("surface");
+
             player = new MediaPlayer();
-            player.setDataSource(this,
+
+            player.setDataSource(
+                this,
                 Uri.parse(data.getString("url")));
+
             player.setVolume(0, 0);
 
-            Surface s = data.getParcelable("surface");
+            player.setWakeMode(
+                this,
+                PowerManager.PARTIAL_WAKE_LOCK);
 
-            if (s != null && s.isValid()) {
-                player.setSurface(s);
+            if (preview != null && preview.isValid()) {
+                player.setSurface(preview);
             }
 
             player.setOnErrorListener((p, w, e) -> {
@@ -89,9 +179,11 @@ public class PlayerService extends Service {
 
             player.setOnPreparedListener(p -> {
                 if (!active || g != generation) return;
+
                 try {
                     p.start();
                     sample(g, 0, -1, 0);
+
                 } catch (Exception e) {
                     finish(g, "error", 0, 0);
                 }
@@ -100,25 +192,32 @@ public class PlayerService extends Service {
             player.prepareAsync();
 
             handler.postDelayed(() ->
-                finish(g, "timeout", 0, 0), 60000);
+                finish(g, "timeout", 0, 0),
+                60000);
 
         } catch (Exception e) {
             finish(g, "error", 0, 0);
         }
     }
 
-    private void sample(int g, int count,
-                        int last, int misses) {
+    private void sample(
+            int g,
+            int count,
+            int last,
+            int misses) {
 
         handler.postDelayed(() -> {
 
-            if (!active || g != generation
-                    || player == null) return;
+            if (!active ||
+                g != generation ||
+                player == null) return;
 
             try {
                 int pos = player.getCurrentPosition();
-                boolean moving = player.isPlaying()
-                    && (last < 0 || pos > last);
+
+                boolean moving =
+                    player.isPlaying() &&
+                    (last < 0 || pos > last);
 
                 int bad = moving ? 0 : misses + 1;
 
@@ -130,20 +229,27 @@ public class PlayerService extends Service {
                 int height = player.getVideoHeight();
                 int width = player.getVideoWidth();
 
-                if (count >= 3 && height > 0
-                        && height < 720) {
+                if (count >= 3 &&
+                    height > 0 &&
+                    height < 720) {
+
                     finish(g, "low", width, height);
                     return;
                 }
 
-                if (count >= 14 && moving
-                        && height >= 720) {
+                if (count >= 14 &&
+                    moving &&
+                    height >= 720) {
+
                     finish(g, "ok", width, height);
                     return;
                 }
 
-                sample(g, moving ? count + 1 : 0,
-                    pos, bad);
+                sample(
+                    g,
+                    moving ? count + 1 : 0,
+                    pos,
+                    bad);
 
             } catch (Exception e) {
                 finish(g, "error", 0, 0);
@@ -152,45 +258,72 @@ public class PlayerService extends Service {
         }, 2000);
     }
 
-    private void finish(int g, String result,
-                        int width, int height) {
+    private void finish(
+            int g,
+            String result,
+            int width,
+            int height) {
 
         if (!active || g != generation) return;
 
         active = false;
 
-        Message reply = Message.obtain(null, RESULT);
+        Message reply =
+            Message.obtain(null, RESULT);
+
         reply.arg1 = token;
 
         Bundle data = new Bundle();
+
         data.putString("result", result);
         data.putInt("width", width);
         data.putInt("height", height);
+
         reply.setData(data);
 
         release();
 
         try {
-            if (client != null) client.send(reply);
+            if (client != null) {
+                client.send(reply);
+            }
+
         } catch (RemoteException ignored) {}
     }
 
     private void release() {
+
         active = false;
         generation++;
-
-        handler.removeCallbacksAndMessages(null);
 
         MediaPlayer old = player;
         player = null;
 
-        if (old != null) {
-            try {
+        arm(10000);
+
+        try {
+            if (old != null) {
+
                 old.setOnPreparedListener(null);
                 old.setOnErrorListener(null);
                 old.setOnCompletionListener(null);
+
                 old.release();
-            } catch (Exception ignored) {}
+            }
+
+        } catch (Exception ignored) {
+
+        } finally {
+
+            if (preview != null) {
+                try {
+                    preview.release();
+                } catch (Exception ignored) {}
+
+                preview = null;
+            }
+
+            disarm();
         }
     }
 
@@ -201,10 +334,18 @@ public class PlayerService extends Service {
 
     @Override
     public void onDestroy() {
+
         handler.post(() -> {
+
             release();
+
+            destroyed = true;
+
+            watchdog.removeCallbacks(guard);
+
             worker.quitSafely();
         });
+
         super.onDestroy();
     }
 }
