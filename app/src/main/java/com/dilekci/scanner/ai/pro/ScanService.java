@@ -22,7 +22,9 @@ public class ScanService extends Service {
     private Messenger remote;
     private ServiceConnection connection;
     private boolean inFlight;
-    private int recoveries, connectionFailures;
+    private int recoveries, connectionFailures, consecutiveErrors;
+    private String lastDetail="", lastSaveError="";
+    private boolean checkingRecovery;
     private final Runnable deadline = () -> recover("Oynatıcı zaman aşımı");
     private Messenger replies;
 
@@ -51,7 +53,7 @@ public class ScanService extends Service {
     private void recover(String reason){
         if(!running||destroyed)return;
         boolean had=inFlight;inFlight=false;token++;disconnect();
-        if(had){failed++;timedOut++;recoveries++;index++;currentUrl=null;currentName=null;}
+        if(had){failed++;timedOut++;recoveries++;index++;currentUrl=null;currentName=null;checkingRecovery=true;consecutiveErrors=0;}
         else if(++connectionFailures>=3){end("Oynatıcı bağlantısı kurulamadı."+counters());return;}
         update(reason+" | "+index+"/"+total+counters());
         handler.postDelayed(this::connect,1500);
@@ -60,6 +62,9 @@ public class ScanService extends Service {
         if(msg.what!=PlayerService.RESULT)return false;
         if(!running||!inFlight||msg.arg1!=token)return true;
         Bundle data=msg.getData();String result=data.getString("result", "error");
+        lastDetail=data.getString("detail", "");
+        if("error".equals(result)) consecutiveErrors++; else consecutiveErrors=0;
+        if("ok".equals(result)) checkingRecovery=false;
         finish(result,data.getInt("width"),data.getInt("height"));return true;
     }
     private final LinkedHashMap<String,String> queue=new LinkedHashMap<>();
@@ -75,7 +80,7 @@ public class ScanService extends Service {
     private int total;
     private String currentUrl, currentName;
     private int index, token, failed, lowQuality, stalled, timedOut, saveErrors;
-    private String counters(){return " | Başarılı: "+passed.size()+" | Hata: "+failed+" | Tekrarlanan: "+duplicates+" | Düşük kalite: "+lowQuality+" | Takılan: "+stalled+" | Zaman aşımı: "+timedOut+" | Kayıt hatası: "+saveErrors+" | Kurtarma: "+recoveries;}
+    private String counters(){return " | Başarılı: "+passed.size()+" | Hata: "+failed+" | Tekrarlanan: "+duplicates+" | Düşük kalite: "+lowQuality+" | Takılan: "+stalled+" | Zaman aşımı: "+timedOut+" | Kayıt hatası: "+saveErrors+" | Kurtarma: "+recoveries+(lastDetail.isEmpty()?"":" | Oynatıcı: "+lastDetail)+(lastSaveError.isEmpty()?"":" | Kayıt: "+lastSaveError);}
     private Uri exportUri;
     private String exportName;
     public static void setPreview(Surface s){
@@ -107,7 +112,7 @@ public class ScanService extends Service {
     }
     private void begin(){
         if(destroyed||!running)return;
-        token++;disconnect();inFlight=false;recoveries=connectionFailures=0;
+        token++;disconnect();inFlight=false;recoveries=connectionFailures=consecutiveErrors=0;checkingRecovery=false;lastDetail=lastSaveError="";
         queue.clear();passed.clear();bestUrl.clear();bestQuality.clear();index=0;duplicates=0;failed=lowQuality=stalled=timedOut=saveErrors=0;exportUri=null;exportName="DILEKCI_BASARILI_"+System.currentTimeMillis()+".m3u";
         try(BufferedReader r=new BufferedReader(new InputStreamReader(openFileInput("scan_queue.m3u"),StandardCharsets.UTF_8))){String line,name="Kanal";while((line=r.readLine())!=null){if(line.startsWith("#EXTINF:")){int c=line.indexOf(',');name=c>=0?line.substring(c+1):"Kanal";}else if(line.startsWith("https://")||line.startsWith("http://")){queue.putIfAbsent(line,name);name="Kanal";}}}catch(Exception e){end("Liste okunamadı");return;}
         total=queue.size();if(total==0){end("Liste boş");return;}connect();
@@ -135,10 +140,13 @@ public class ScanService extends Service {
             if(previous==null||quality>bestQuality.get(key)){
                 if(previous!=null)passed.remove(previous);
                 passed.put(u,name);bestUrl.put(key,u);bestQuality.put(key,quality);
-                try{save();}catch(Exception e){saveErrors++;}
+                try{save();lastSaveError="";}catch(Exception e){saveErrors++;lastSaveError=e.getClass().getSimpleName();android.util.Log.w("DilekciScan","M3U: "+lastSaveError);}
+
             }
         }else{failed++;if("low".equals(result))lowQuality++;if("stalled".equals(result))stalled++;if("timeout".equals(result))timedOut++;}
-        currentUrl=null;currentName=null;index++;handler.postDelayed(this::next,250);
+        currentUrl=null;currentName=null;index++;
+        if(checkingRecovery && consecutiveErrors>=3){end("Kurtarma sonrası oynatıcı hataları sürüyor; test durduruldu."+counters());return;}
+        handler.postDelayed(this::next,250);
     }
     private void save()throws IOException{
         if(Build.VERSION.SDK_INT>=29){if(exportUri==null){ContentValues v=new ContentValues();v.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,exportName);v.put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"audio/x-mpegurl");v.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,Environment.DIRECTORY_DOWNLOADS);exportUri=getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,v);}if(exportUri==null)throw new IOException();try(OutputStream o=getContentResolver().openOutputStream(exportUri,"wt")){if(o==null)throw new IOException();writePassed(o);}}
