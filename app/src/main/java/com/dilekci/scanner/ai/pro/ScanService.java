@@ -13,11 +13,13 @@ import java.nio.charset.StandardCharsets;
 public class ScanService extends Service {
     public static final String STOP="com.dilekci.scanner.ai.pro.STOP";
     public static final String START="com.dilekci.scanner.ai.pro.START";
-    public static String status="Tarama bekleniyor";
-    public static boolean running=false;
-    public static Surface surface;
-    private static ScanService instance;
-    private final Handler handler=new Handler(Looper.getMainLooper());
+    public static volatile String status="Tarama bekleniyor";
+    public static volatile boolean running=false;
+    public static volatile Surface surface;
+    private static volatile ScanService instance;
+    private HandlerThread worker;
+    private Handler handler;
+    private volatile boolean destroyed;
     private final LinkedHashMap<String,String> queue=new LinkedHashMap<>();
     private final LinkedHashMap<String,String> passed=new LinkedHashMap<>();
     private final Map<String,String> bestUrl=new HashMap<>();
@@ -37,9 +39,12 @@ public class ScanService extends Service {
     private String exportName;
     public static void setPreview(Surface s){
         surface=s;
-        if(instance!=null && instance.player!=null)try{instance.player.setSurface(s);}catch(Exception ignored){}
+        ScanService service=instance;
+        if(service!=null && service.handler!=null) service.handler.post(()->{
+            if(service.player!=null && !service.destroyed)try{Surface latest=surface; service.player.setSurface(latest!=null&&latest.isValid()?latest:null);}catch(Exception ignored){}
+        });
     }
-    @Override public void onCreate(){super.onCreate();instance=this;
+    @Override public void onCreate(){super.onCreate();worker=new HandlerThread("DilekciScan", android.os.Process.THREAD_PRIORITY_BACKGROUND);worker.start();handler=new Handler(worker.getLooper());instance=this;
         if(Build.VERSION.SDK_INT>=26)getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel("scan","Kanal tarama",NotificationManager.IMPORTANCE_LOW));
     }
     private Notification notification(){
@@ -50,23 +55,28 @@ public class ScanService extends Service {
     }
     private void update(String s){status=s;getSystemService(NotificationManager.class).notify(71,notification());}
     @Override public int onStartCommand(Intent intent,int flags,int id){
-        if(intent==null||STOP.equals(intent.getAction())){end("Tarama durduruldu."+counters());return START_NOT_STICKY;}
+        if(intent==null||STOP.equals(intent.getAction())){handler.post(()->end("Tarama durduruldu."+counters()));return START_NOT_STICKY;}
         if(!START.equals(intent.getAction()))return START_NOT_STICKY;
         if(running)return START_NOT_STICKY;
-        release();handler.removeCallbacksAndMessages(null);token++;running=true;status="Liste hazırlanıyor";startForeground(71,notification());
+        running=true;status="Liste hazırlanıyor";startForeground(71,notification());
+        handler.post(this::begin);return START_NOT_STICKY;
+    }
+    private void begin(){
+        if(destroyed||!running)return;
+        release();token++;
         queue.clear();passed.clear();bestUrl.clear();bestQuality.clear();index=0;duplicates=0;failed=lowQuality=stalled=timedOut=saveErrors=0;exportUri=null;exportName="DILEKCI_BASARILI_"+System.currentTimeMillis()+".m3u";
-        try(BufferedReader r=new BufferedReader(new InputStreamReader(openFileInput("scan_queue.m3u"),StandardCharsets.UTF_8))){String line,name="Kanal";while((line=r.readLine())!=null){if(line.startsWith("#EXTINF:")){int c=line.indexOf(',');name=c>=0?line.substring(c+1):"Kanal";}else if(line.startsWith("https://")||line.startsWith("http://")){queue.putIfAbsent(line,name);name="Kanal";}}}catch(Exception e){end("Liste okunamadı");return START_NOT_STICKY;}
-        total=queue.size();next();return START_NOT_STICKY;
+        try(BufferedReader r=new BufferedReader(new InputStreamReader(openFileInput("scan_queue.m3u"),StandardCharsets.UTF_8))){String line,name="Kanal";while((line=r.readLine())!=null){if(line.startsWith("#EXTINF:")){int c=line.indexOf(',');name=c>=0?line.substring(c+1):"Kanal";}else if(line.startsWith("https://")||line.startsWith("http://")){queue.putIfAbsent(line,name);name="Kanal";}}}catch(Exception e){end("Liste okunamadı");return;}
+        total=queue.size();next();
     }
     private void next(){
-        release();handler.removeCallbacksAndMessages(null);
-        if(!running)return;
+        release();
+        if(!running||destroyed)return;
         if(index>=total){end("Bitti: "+index+"/"+total+counters());return;}
         Iterator<Map.Entry<String,String>> pending=queue.entrySet().iterator();
         Map.Entry<String,String> entry=pending.next();
         currentUrl=entry.getKey();currentName=entry.getValue();pending.remove();
         final int t=++token;String url=currentUrl;update("Test: "+currentName+" | "+(index+1)+"/"+total+counters());
-        try{player=new MediaPlayer();player.setDataSource(this,Uri.parse(url));player.setVolume(0,0);player.setWakeMode(this,PowerManager.PARTIAL_WAKE_LOCK);if(surface!=null&&surface.isValid())player.setSurface(surface);
+        try{player=new MediaPlayer();player.setDataSource(this,Uri.parse(url));player.setVolume(0,0);player.setWakeMode(this,PowerManager.PARTIAL_WAKE_LOCK);Surface preview=surface;if(preview!=null&&preview.isValid())player.setSurface(preview);
             player.setOnErrorListener((p,w,e)->{finish(t,false);return true;});player.setOnCompletionListener(p->finish(t,false));
             player.setOnPreparedListener(p->{if(t!=token)return;try{p.start();sample(t,0,-1,0);}catch(Exception e){finish(t,false);}});
             player.prepareAsync();handler.postDelayed(()->{if(t==token&&running){timedOut++;finish(t,false);}},60000);
@@ -98,11 +108,12 @@ public class ScanService extends Service {
             if(previous==null||quality>bestQuality.get(key)){
                 if(previous!=null)passed.remove(previous);
                 passed.put(u,name);bestUrl.put(key,u);bestQuality.put(key,quality);
+                release();
                 try{save();}catch(Exception e){saveErrors++;}
             }
         }
         else failed++;
-        currentUrl=null;currentName=null;index++;handler.post(this::next);
+        release();currentUrl=null;currentName=null;index++;handler.postDelayed(this::next,250);
     }
     private void save()throws IOException{
         if(Build.VERSION.SDK_INT>=29){if(exportUri==null){ContentValues v=new ContentValues();v.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,exportName);v.put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"audio/x-mpegurl");v.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,Environment.DIRECTORY_DOWNLOADS);exportUri=getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,v);}if(exportUri==null)throw new IOException();try(OutputStream o=getContentResolver().openOutputStream(exportUri,"wt")){if(o==null)throw new IOException();writePassed(o);}}
@@ -116,8 +127,12 @@ public class ScanService extends Service {
         }
         writer.flush();
     }
-    private void release(){if(player!=null){MediaPlayer old=player;player=null;try{old.release();}catch(Exception ignored){}}}
+    private void release(){if(player!=null){MediaPlayer old=player;player=null;try{old.setOnPreparedListener(null);old.setOnErrorListener(null);old.setOnCompletionListener(null);}catch(Exception ignored){}try{old.release();}catch(Exception ignored){}}}
     private void end(String s){running=false;token++;handler.removeCallbacksAndMessages(null);release();queue.clear();passed.clear();bestUrl.clear();bestQuality.clear();currentUrl=null;currentName=null;status=s;stopForeground(true);stopSelf();}
-    @Override public void onDestroy(){running=false;token++;handler.removeCallbacksAndMessages(null);release();queue.clear();passed.clear();bestUrl.clear();bestQuality.clear();currentUrl=null;currentName=null;instance=null;super.onDestroy();}
+    @Override public void onDestroy(){
+        destroyed=true;running=false;if(instance==this)instance=null;
+        handler.post(()->{token++;handler.removeCallbacksAndMessages(null);release();queue.clear();passed.clear();bestUrl.clear();bestQuality.clear();currentUrl=null;currentName=null;worker.quitSafely();});
+        super.onDestroy();
+    }
     @Override public IBinder onBind(Intent i){return null;}
 }
