@@ -529,6 +529,28 @@ public class MainActivity extends Activity {
                 }catch(Exception e){result.setText("Katalog kaydedilemedi. HTTPS adresini kontrol edin.");}
             }).show();
     }
+    // Independent metadata lookup: never imports streams from Wikidata.
+    private String discoverPublisherMetadata(String country){
+        HttpsURLConnection c=null;
+        try{
+            String filter="*".equals(country)?"":" VALUES ?iso { \""+country+"\" } ";
+            String query="PREFIX wdt: <http://www.wikidata.org/prop/direct/> PREFIX wd: <http://www.wikidata.org/entity/> SELECT DISTINCT ?station ?site ?iso WHERE { "+filter+" ?station wdt:P31 wd:Q2001305; wdt:P856 ?site; wdt:P17 ?nation. ?nation wdt:P297 ?iso. } ORDER BY ?station ?site ?iso LIMIT 500";
+            c=(HttpsURLConnection)new URL("https://query-next.wikidata.org/sparql?timeout=10s&query="+Uri.encode(query)).openConnection();
+            c.setInstanceFollowRedirects(false);c.setConnectTimeout(5000);c.setReadTimeout(15000);
+            c.setRequestProperty("Accept","application/sparql-results+json");
+            c.setRequestProperty("User-Agent","DilekciScanner/10 (https://github.com/hajdajm99-droid/Dilekci-IPTV-Scanner-AI-Pro)");
+            int http=c.getResponseCode();if(http!=200)return " | Wikidata HTTP "+http;
+            JSONArray rows;
+            try(InputStream in=c.getInputStream()){rows=new JSONObject(new String(bounded(in,2*1024*1024),StandardCharsets.UTF_8)).getJSONObject("results").getJSONArray("bindings");}
+            Set<String> sites=new HashSet<>();
+            for(int i=0;i<rows.length();i++){
+                JSONObject row=rows.optJSONObject(i);if(row==null)continue;
+                JSONObject site=row.optJSONObject("site");if(site==null)continue;
+                try{URL u=new URL(site.optString("value"));if("https".equals(u.getProtocol())&&u.getUserInfo()==null&&!u.getHost().isEmpty())sites.add(u.toExternalForm());}catch(Exception ignored){}
+            }
+            return " | Wikidata: "+sites.size()+" yayıncı sitesi adayı (yayın izni doğrulanmadı)";
+        }catch(Exception e){return " | Wikidata erişim hatası";}finally{if(c!=null)c.disconnect();}
+    }
     private String extraCatalogReport="";
     private void discoverExtraCatalogs(String country,LinkedHashMap<String,String> found){
         ArrayList<String> sources=new ArrayList<>(extraCatalogPrefs().getStringSet("urls",Collections.emptySet()));
@@ -620,6 +642,7 @@ public class MainActivity extends Activity {
         }
         if(size>0)progress.edit().putInt(cursorKey,(start+attempts)%size).commit();
         discoverExtraCatalogs(country,found);
+        extraCatalogReport+=discoverPublisherMetadata(country);
         return found;
     }
     private void discoverOfficialPage(URL page,String name,LinkedHashMap<String,String> found) throws Exception {
