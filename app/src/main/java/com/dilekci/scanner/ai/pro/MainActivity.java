@@ -511,22 +511,36 @@ public class MainActivity extends Activity {
         for(int i=0;i<channels.length();i++){JSONObject ch=channels.optJSONObject(i);if(ch==null||ch.optBoolean("is_nsfw",true)||!ch.isNull("closed"))continue;if(!"*".equals(country)&&!country.equals(ch.optString("country")))continue;eligible.put(ch.optString("id"),ch);}
         LinkedHashMap<String,String> found=new LinkedHashMap<>();
         for(int i=0;i<streams.length();i++){JSONObject st=streams.optJSONObject(i);if(st==null)continue;JSONObject ch=eligible.get(st.optString("channel"));if(ch==null)continue;String link=st.optString("url");try{URL u=new URL(link), site=new URL(ch.optString("website"));String host=site.getHost().toLowerCase(Locale.ROOT).replaceFirst("^www[.]", "");String h=u.getHost().toLowerCase(Locale.ROOT);if(!"https".equals(u.getProtocol())||u.getUserInfo()!=null||host.isEmpty()||!(h.equals(host)||h.endsWith("."+host)))continue;found.putIfAbsent(link,"*".equals(country)?new Locale("",ch.optString("country")).getDisplayCountry(new Locale("tr","TR"))+" | "+ch.optString("name"):ch.optString("name"));}catch(Exception ignored){}}
-        // Independent discovery from public broadcaster pages, without guessing stream URLs.
+        // Rotate through broadcaster websites listed in the catalog, in bounded batches.
         ArrayList<JSONObject> sites=new ArrayList<>(eligible.values());
-        sites.sort(Comparator.comparing(ch -> ch.optString("name"), String.CASE_INSENSITIVE_ORDER));
-        HashSet<String> visited=new HashSet<>();
-        int attempts=0;
+        sites.sort(Comparator.comparing(ch -> ch.optString("id")));
+        LinkedHashMap<String,JSONObject> unique=new LinkedHashMap<>();
         for(JSONObject ch:sites){
-            if(attempts>=40 || "*".equals(country))break;
             try{
                 URL page=new URL(ch.optString("website"));
-                if(!"https".equalsIgnoreCase(page.getProtocol())||page.getUserInfo()!=null||!visited.add(page.getHost().toLowerCase(Locale.ROOT)))continue;
-                attempts++;
-                final int checked=attempts;
-                runOnUiThread(()->{if(!isDestroyed()&&!isFinishing())result.setText("Resmi yayıncı siteleri inceleniyor: "+checked+" / en fazla 40");});
-                discoverOfficialPage(page,ch.optString("name"),found);
+                if(!"https".equalsIgnoreCase(page.getProtocol())||page.getUserInfo()!=null||page.getHost().isEmpty())continue;
+                unique.putIfAbsent(page.toExternalForm(),ch);
             }catch(Exception ignored){}
         }
+        sites=new ArrayList<>(unique.values());
+        android.content.SharedPreferences progress=getSharedPreferences("discovery_sources_v10",MODE_PRIVATE);
+        String cursorKey="cursor_"+country;
+        int size=sites.size();
+        int start=size==0?0:Math.floorMod(progress.getInt(cursorKey,0),size);
+        int limit=Math.min(40,size), attempts=0;
+        for(int offset=0;offset<limit;offset++){
+            if(isDestroyed()||isFinishing())break;
+            JSONObject ch=sites.get((start+offset)%size);
+            final int checked=++attempts;
+            runOnUiThread(()->{if(!isDestroyed()&&!isFinishing())result.setText("Yayıncı kaynakları: "+checked+" / "+limit+" | Toplam aday: "+size);});
+            try{
+                URL page=new URL(ch.optString("website"));
+                String name=ch.optString("name");
+                if("*".equals(country))name=new Locale("",ch.optString("country")).getDisplayCountry(new Locale("tr","TR"))+" | "+name;
+                discoverOfficialPage(page,name,found);
+            }catch(Exception ignored){}
+        }
+        if(size>0)progress.edit().putInt(cursorKey,(start+attempts)%size).commit();
         return found;
     }
     private void discoverOfficialPage(URL page,String name,LinkedHashMap<String,String> found) throws Exception {
