@@ -157,6 +157,7 @@ public class MainActivity extends Activity {
                 } catch(Exception e) { runOnUiThread(()->{result.setText("Liste indirilemedi veya okunamadı. HTTPS adresini ve liste biçimini kontrol edin.");download.setEnabled(true);countrySearch.setEnabled(true);}); }
             }).start();
         });
+        Button extra = new Button(this); extra.setText("İZİNLİ EK KATALOG EKLE"); addFixedButton(layout,extra); extra.setOnClickListener(v->showExtraCatalogs());
         Button local = new Button(this); local.setText("DOSYADAN YÜKLE (M3U / M3U8 / TXT / ZIP / RAR)"); addFixedButton(layout,local);
         local.setOnClickListener(v -> { Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT); pick.setType("*/*"); pick.addCategory(Intent.CATEGORY_OPENABLE); pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true); startActivityForResult(pick,61); });
         Button scan=new Button(this); scan.setText("KALİTE TESTİNİ BAŞLAT"); addFixedButton(layout,scan);
@@ -479,7 +480,7 @@ public class MainActivity extends Activity {
                         for(Map<String,String> entries:saved.values())seen.addAll(entries.keySet());
                         int total=output.size();
                         output.keySet().removeAll(seen);
-                        String report=mode+" | Bulunan: "+total+" | Eski: "+(total-output.size())+" | Yeni: "+output.size();
+                        String report=mode+" | Bulunan: "+total+" | Eski: "+(total-output.size())+" | Yeni: "+output.size()+extraCatalogReport;
                         if(output.isEmpty()){result.setText(report+"\nYeni kanal bulunamadı. Eski listeler korundu.");return;}
                         int before=saved.size();
                         if("*".equals(code)){
@@ -506,6 +507,61 @@ public class MainActivity extends Activity {
             }catch(Exception e){runOnUiThread(()->{result.setText("Arama tamamlanamadı. Katalog erişimini ve internet bağlantısını kontrol edin.");country.setEnabled(true);download.setEnabled(true);});}
         }).start();
     }
+
+    private android.content.SharedPreferences extraCatalogPrefs(){
+        return getSharedPreferences("approved_catalogs_v10",MODE_PRIVATE);
+    }
+    private void showExtraCatalogs(){
+        EditText field=new EditText(this);
+        field.setHint("https://.../catalog.json");
+        field.setSingleLine(true);
+        new android.app.AlertDialog.Builder(this).setTitle("İzinli ek katalog")
+            .setMessage("Yalnızca otomatik erişim ve yayın kullanım izni bulunan JSON kataloglarını ekleyin. Biçim: country, name, website, url, is_nsfw, authorized alanları olan JSON dizisi.")
+            .setView(field).setNegativeButton("İptal",null)
+            .setPositiveButton("Ekle",(d,w)->{
+                try{
+                    URL u=new URL(field.getText().toString().trim());
+                    if(!"https".equals(u.getProtocol())||u.getUserInfo()!=null||u.getQuery()!=null||u.getRef()!=null||u.getHost().isEmpty())throw new IOException();
+                    Set<String> sources=new HashSet<>(extraCatalogPrefs().getStringSet("urls",Collections.emptySet()));
+                    sources.add(u.toExternalForm());
+                    if(!extraCatalogPrefs().edit().putStringSet("urls",sources).commit())throw new IOException();
+                    result.setText("İzinli katalog kaydedildi. Sonraki aramada kullanılacak.");
+                }catch(Exception e){result.setText("Katalog kaydedilemedi. HTTPS adresini kontrol edin.");}
+            }).show();
+    }
+    private String extraCatalogReport="";
+    private void discoverExtraCatalogs(String country,LinkedHashMap<String,String> found){
+        ArrayList<String> sources=new ArrayList<>(extraCatalogPrefs().getStringSet("urls",Collections.emptySet()));
+        Collections.sort(sources);
+        int ok=0,failed=0;
+        for(String source:sources){
+            if(isDestroyed()||isFinishing())break;
+            HttpsURLConnection c=null;
+            try{
+                c=(HttpsURLConnection)new URL(source).openConnection();
+                c.setInstanceFollowRedirects(false);c.setConnectTimeout(5000);c.setReadTimeout(5000);
+                if(c.getResponseCode()!=200)throw new IOException();
+                JSONArray rows;
+                try(InputStream in=c.getInputStream()){rows=new JSONArray(new String(bounded(in,8*1024*1024),StandardCharsets.UTF_8));}
+                for(int i=0;i<rows.length();i++){
+                    JSONObject row=rows.optJSONObject(i);
+                    if(row==null||row.optBoolean("is_nsfw",true)||!row.optBoolean("authorized",false))continue;
+                    String nation=row.optString("country"),name=row.optString("name");
+                    if(!Arrays.asList(Locale.getISOCountries()).contains(nation)||name.trim().isEmpty()||(!"*".equals(country)&&!country.equals(nation)))continue;
+                    try{
+                        URL u=new URL(row.optString("url")),site=new URL(row.optString("website"));
+                        String host=site.getHost().toLowerCase(Locale.ROOT).replaceFirst("^www[.]","");
+                        String h=u.getHost().toLowerCase(Locale.ROOT);
+                        if(!"https".equals(u.getProtocol())||!"https".equals(site.getProtocol())||u.getUserInfo()!=null||host.isEmpty()||!(h.equals(host)||h.endsWith("."+host)))continue;
+                        found.putIfAbsent(u.toExternalForm(),"*".equals(country)?new Locale("",nation).getDisplayCountry(new Locale("tr","TR"))+" | "+name:name);
+                    }catch(Exception ignored){}
+                }
+                ok++;
+            }catch(Exception e){failed++;}finally{if(c!=null)c.disconnect();}
+        }
+        extraCatalogReport=" | Ek katalog: "+ok+"/"+sources.size()+" | Hata: "+failed;
+    }
+
     private LinkedHashMap<String,String> discoverStreams(String country) throws Exception {
         JSONArray channels=catalog("channels"), streams=catalog("streams"); Map<String,JSONObject> eligible=new LinkedHashMap<>();
         for(int i=0;i<channels.length();i++){JSONObject ch=channels.optJSONObject(i);if(ch==null||ch.optBoolean("is_nsfw",true)||!ch.isNull("closed"))continue;if(!"*".equals(country)&&!country.equals(ch.optString("country")))continue;eligible.put(ch.optString("id"),ch);}
@@ -563,6 +619,7 @@ public class MainActivity extends Activity {
             }catch(Exception ignored){}
         }
         if(size>0)progress.edit().putInt(cursorKey,(start+attempts)%size).commit();
+        discoverExtraCatalogs(country,found);
         return found;
     }
     private void discoverOfficialPage(URL page,String name,LinkedHashMap<String,String> found) throws Exception {
