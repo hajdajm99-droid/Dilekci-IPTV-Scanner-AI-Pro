@@ -480,8 +480,21 @@ public class MainActivity extends Activity {
             .setTitle("ARAŞTIRMA SONUÇLARI").setView(scroll).setPositiveButton("Kapat",null).create();
         dialog.show();
         if(dialog.getWindow()!=null)dialog.getWindow().setLayout((int)(getResources().getDisplayMetrics().widthPixels*.80f),(int)(getResources().getDisplayMetrics().heightPixels*.78f));
+        Button close=dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE);
+        close.setFocusable(true); close.setFocusableInTouchMode(true);
+        close.setOnFocusChangeListener((v,focused)->{
+            android.graphics.drawable.GradientDrawable bg=new android.graphics.drawable.GradientDrawable();
+            bg.setColor(Color.rgb(30,41,59)); bg.setCornerRadius(dp(5));
+            bg.setStroke(dp(3),focused?Color.YELLOW:Color.TRANSPARENT);
+            close.setBackground(bg); close.setTextColor(Color.WHITE);
+        });
+        close.setOnKeyListener((v,key,event)->{
+            if(event.getAction()==android.view.KeyEvent.ACTION_DOWN && key==android.view.KeyEvent.KEYCODE_DPAD_LEFT){scroll.requestFocus();return true;}
+            return false;
+        });
         scroll.setOnKeyListener((v,key,event)->{
             if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;
+            if(key==android.view.KeyEvent.KEYCODE_DPAD_RIGHT){close.requestFocus();return true;}
             if(key==android.view.KeyEvent.KEYCODE_DPAD_DOWN){scroll.smoothScrollBy(0,dp(72));return true;}
             if(key==android.view.KeyEvent.KEYCODE_DPAD_UP){scroll.smoothScrollBy(0,-dp(72));return true;}
             return false;
@@ -616,6 +629,51 @@ public class MainActivity extends Activity {
         extraCatalogReport=" | Ek katalog: "+ok+"/"+sources.size()+" | Hata: "+failed;
     }
 
+    private void discoverPublicPlaylists(String country,LinkedHashMap<String,String> found){
+        String[][] sources={
+            {"Nexonic", "https://nexonic-technologies.github.io/nexonic-iptv/playlists/verified.m3u"},
+            {"Broadcast Atlas", "https://broadcastatlas.com/official.m3u"},
+            {"FreeCastHub", "https://raw.githubusercontent.com/freecasthub/public-iptv/main/playlist.m3u"}
+        };
+        for(String[] source:sources){
+            HttpsURLConnection c=null; int added=0;
+            try{
+                c=(HttpsURLConnection)new URL(source[1]).openConnection();
+                c.setInstanceFollowRedirects(false);c.setConnectTimeout(8000);c.setReadTimeout(15000);
+                if(c.getResponseCode()!=200)throw new IOException("HTTP "+c.getResponseCode());
+                String data;
+                try(InputStream in=c.getInputStream()){data=new String(bounded(in,16*1024*1024),StandardCharsets.UTF_8);}
+                if(!data.replaceFirst("^\\uFEFF", "").trim().startsWith("#EXTM3U")||data.contains("#EXT-X-"))throw new IOException("M3U");
+                String name=null,nation="",group="";
+                for(String raw:data.split("\\r?\\n")){
+                    String line=raw.trim();
+                    if(line.startsWith("#EXTINF:")){
+                        int comma=line.lastIndexOf(',');name=comma<0?null:line.substring(comma+1).trim();
+                        nation=playlistAttr(line,"tvg-country").toUpperCase(Locale.ROOT);
+                        group=playlistAttr(line,"group-title").toLowerCase(Locale.ROOT);
+                    }else if(!line.isEmpty()&&!line.startsWith("#")){
+                        if(name!=null&&!name.isEmpty()&&!group.matches(".*(adult|xxx|porn|radio|18\\+).*")){
+                            if(!Arrays.asList(Locale.getISOCountries()).contains(nation))nation="";
+                            if("*".equals(country)||country.equals(nation))try{
+                                URL u=new URL(line);
+                                if("https".equals(u.getProtocol())&&u.getUserInfo()==null&&u.getQuery()==null&&u.getRef()==null&&!u.getHost().isEmpty()&&u.getPath().toLowerCase(Locale.ROOT).endsWith(".m3u8")){
+                                    String label=nation.isEmpty()?"Bilinmeyen ülke":new Locale("",nation).getDisplayCountry(new Locale("tr","TR"));
+                                    if(found.putIfAbsent(u.toExternalForm(),"*".equals(country)?label+" | "+name:name)==null)added++;
+                                }
+                            }catch(Exception ignored){}
+                        }
+                        name=null;
+                    }
+                }
+                extraCatalogReport+=" | "+source[0]+": "+added+" ek aday";
+            }catch(Exception e){extraCatalogReport+=" | "+source[0]+": erişim/biçim hatası";}
+            finally{if(c!=null)c.disconnect();}
+        }
+    }
+    private String playlistAttr(String line,String key){
+        java.util.regex.Matcher m=java.util.regex.Pattern.compile("(?:^|\\s)"+key+"=\"([^\"]*)\"").matcher(line);
+        return m.find()?m.group(1).trim():"";
+    }
     private LinkedHashMap<String,String> discoverStreams(String country) throws Exception {
         JSONArray channels=catalog("channels"), streams=catalog("streams"); Map<String,JSONObject> eligible=new LinkedHashMap<>();
         for(int i=0;i<channels.length();i++){JSONObject ch=channels.optJSONObject(i);if(ch==null||ch.optBoolean("is_nsfw",true)||!ch.isNull("closed"))continue;if(!"*".equals(country)&&!country.equals(ch.optString("country")))continue;eligible.put(ch.optString("id"),ch);}
@@ -684,6 +742,7 @@ public class MainActivity extends Activity {
         boolean stored=progress.edit().putInt(cursorKey,next).putStringSet("visited_sites_"+country,history).commit();
         String reason=attempts>=limit?"Parti tamamlandı":(isDestroyed()||isFinishing()?"Ekran kapandı":"180 saniye süre sınırı");
         discoverExtraCatalogs(country,found);
+        discoverPublicPlaylists(country,found);
         extraCatalogReport+=discoverPublisherMetadata(country);
         extraCatalogReport+="\nAna katalog site adayı: "+size+" | Denenen: "+attempts+" | Farklı ülke: "+visitedCountries.size()+" | Yeni denenen: "+fresh+" | Önceden denenen: "+(attempts-fresh)+" | HTML başarılı: "+ok+" | Diğer: "+failed+" | Başlangıç: "+start+" | Sonraki: "+next+" | Bitiş: "+reason+(stored?"":" | Geçmiş kaydedilemedi");
         return found;
