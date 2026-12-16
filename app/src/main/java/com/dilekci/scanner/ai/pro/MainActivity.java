@@ -533,8 +533,11 @@ public class MainActivity extends Activity {
     private String discoverPublisherMetadata(String country){
         HttpsURLConnection c=null;
         try{
+            android.content.SharedPreferences meta=getSharedPreferences("wikidata_metadata_v10",MODE_PRIVATE);
+            String cursorKey="offset_"+country;
+            int offset=Math.max(0,meta.getInt(cursorKey,0));
             String filter="*".equals(country)?"":" VALUES ?iso { \""+country+"\" } ";
-            String query="PREFIX wdt: <http://www.wikidata.org/prop/direct/> PREFIX wd: <http://www.wikidata.org/entity/> SELECT DISTINCT ?station ?site ?iso WHERE { "+filter+" ?station wdt:P31 wd:Q2001305; wdt:P856 ?site; wdt:P17 ?nation. ?nation wdt:P297 ?iso. } ORDER BY ?station ?site ?iso LIMIT 500";
+            String query="PREFIX wdt: <http://www.wikidata.org/prop/direct/> PREFIX wd: <http://www.wikidata.org/entity/> SELECT DISTINCT ?station ?site ?iso WHERE { "+filter+" ?station wdt:P31 wd:Q2001305; wdt:P856 ?site; wdt:P17 ?nation. ?nation wdt:P297 ?iso. } ORDER BY ?station ?site ?iso LIMIT 500 OFFSET "+offset;
             c=(HttpsURLConnection)new URL("https://query-next.wikidata.org/sparql?timeout=10s&query="+Uri.encode(query)).openConnection();
             c.setInstanceFollowRedirects(false);c.setConnectTimeout(5000);c.setReadTimeout(15000);
             c.setRequestProperty("Accept","application/sparql-results+json");
@@ -548,7 +551,11 @@ public class MainActivity extends Activity {
                 JSONObject site=row.optJSONObject("site");if(site==null)continue;
                 try{URL u=new URL(site.optString("value"));if("https".equals(u.getProtocol())&&u.getUserInfo()==null&&!u.getHost().isEmpty())sites.add(u.toExternalForm());}catch(Exception ignored){}
             }
-            return " | Wikidata: "+sites.size()+" yayıncı sitesi adayı (yayın izni doğrulanmadı)";
+            Set<String> history=new HashSet<>(meta.getStringSet("sites_"+country,Collections.emptySet()));
+            int before=history.size();history.addAll(sites);
+            int next=rows.length()<500?0:offset+rows.length();
+            boolean stored=meta.edit().putInt(cursorKey,next).putStringSet("sites_"+country,history).commit();
+            return " | Wikidata: "+sites.size()+" site adayı | Yeni site: "+(history.size()-before)+" | Toplam site: "+history.size()+" | Başlangıç: "+offset+" (yayın izni doğrulanmadı)"+(stored?"":" | Geçmiş kaydedilemedi");
         }catch(Exception e){return " | Wikidata erişim hatası";}finally{if(c!=null)c.disconnect();}
     }
     private String extraCatalogReport="";
