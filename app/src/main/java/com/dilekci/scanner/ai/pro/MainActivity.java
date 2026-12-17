@@ -137,14 +137,14 @@ public class MainActivity extends Activity {
                             bytes=out.toByteArray();
                         }
                     } finally { connection.disconnect(); }
-                    String text=new String(bytes,StandardCharsets.UTF_8).replaceFirst("^\\uFEFF", "");
+                    String text=new String(bytes,StandardCharsets.UTF_8);
                     // Missing playlist header is repaired in the parsed copy.
                     boolean directHls=text.contains("#EXT-X-");
                     LinkedHashMap<String,String> channels=new LinkedHashMap<>();
                     String name=null;
                     if(directHls) channels.put(url.toExternalForm(),"HLS yayın");
                     if(!directHls) try(BufferedReader reader=new BufferedReader(new StringReader(text))) {String raw;while((raw=reader.readLine())!=null) {
-                        String line=raw.trim();
+                        String line=raw.replace("\uFEFF", "").trim();
                         if(line.startsWith("#EXTINF:")) { int comma=line.indexOf(','); name=comma>=0?line.substring(comma+1).trim():"Kanal"; }
                         else if(!line.isEmpty()&&!line.startsWith("#")) {
                             URL channel;
@@ -254,7 +254,21 @@ public class MainActivity extends Activity {
     private LinkedHashMap<String,String> readLocalFile(Uri uri) throws Exception {
         try(InputStream in=getContentResolver().openInputStream(uri)){
             if(in==null)throw new IOException("Dosya açılamadı");
-            byte[] bytes=bounded(in,16*1024*1024); LinkedHashMap<String,String> found=new LinkedHashMap<>();
+            BufferedInputStream buffered=new BufferedInputStream(in);buffered.mark(8);
+            byte[] magic=new byte[7];int magicCount=0;while(magicCount<magic.length){int n=buffered.read(magic,magicCount,magic.length-magicCount);if(n<0)break;magicCount+=n;}buffered.reset();
+            boolean archive=magicCount>=4&&magic[0]==80&&magic[1]==75 || magicCount>=7&&magic[0]==82&&magic[1]==97&&magic[2]==114&&magic[3]==33&&magic[4]==26&&magic[5]==7;
+            LinkedHashMap<String,String> found=new LinkedHashMap<>();
+            if(!archive){
+                InputStream limited=new FilterInputStream(buffered){long count;private void check(int n)throws IOException{if(n>0&&(count+=n)>16L*1024*1024)throw new IOException("Boyut sınırı");}public int read()throws IOException{int n=super.read();if(n>=0)check(1);return n;}public int read(byte[] b,int off,int len)throws IOException{int n=super.read(b,off,len);check(n);return n;}};
+                try(BufferedReader reader=new BufferedReader(new InputStreamReader(limited,StandardCharsets.UTF_8))){String raw,name="Kanal";while((raw=reader.readLine())!=null){
+                    if(raw.contains("#EXT-X-"))throw new IOException("Kanal bulunamadı");
+                    String line=raw.replace("\uFEFF", "").trim();
+                    if(line.startsWith("#EXTINF:")){int comma=line.indexOf(',');name=comma<0?"Kanal":line.substring(comma+1).trim();}
+                    else if(!line.isEmpty()&&!line.startsWith("#")){if(validStream(line))found.putIfAbsent(line,name.isEmpty()?"Kanal":name);name="Kanal";}
+                }}
+                if(found.isEmpty())throw new IOException("Kanal bulunamadı");return found;
+            }
+            byte[] bytes=bounded(buffered,16*1024*1024);
             if(bytes.length>=4 && bytes[0]==80 && bytes[1]==75){
                 try(java.util.zip.ZipInputStream zip=new java.util.zip.ZipInputStream(new ByteArrayInputStream(bytes))){
                     java.util.zip.ZipEntry entry;int entries=0,total=0;
@@ -346,16 +360,32 @@ public class MainActivity extends Activity {
         ids.sort((a,b)->order.compare(a,b));
         String[] labels=new String[ids.size()];boolean[] checks=new boolean[ids.size()];
         for(int i=0;i<ids.size();i++)labels[i]=ids.get(i)+" ("+saved.get(ids.get(i)).size()+")";
-        new android.app.AlertDialog.Builder(this).setTitle("Dışa aktarılacak listeleri seç")
-            .setMultiChoiceItems(labels,checks,(d,i,checked)->checks[i]=checked)
-            .setNeutralButton("Seçilenleri sil",(d,w)->{
-                Set<String> remove=new LinkedHashSet<>();for(int i=0;i<ids.size();i++)if(checks[i])remove.add(ids.get(i));
-                confirmDelete(remove,this::chooseExportFolders);
-            })
-            .setNegativeButton("İptal",null).setPositiveButton("Devam",(d,w)->{
-                Set<String> idsChosen=new LinkedHashSet<>();for(int i=0;i<ids.size();i++)if(checks[i])idsChosen.add(ids.get(i));
-                exportFolders(idsChosen,"Seçilen listeler ("+idsChosen.size()+")");
-            }).show();
+        LinearLayout panel=new LinearLayout(this);panel.setOrientation(LinearLayout.VERTICAL);
+        ListView choices=new ListView(this);choices.setChoiceMode(ListView.CHOICE_MODE_MULTIPLE);
+        choices.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_list_item_multiple_choice,labels));
+        choices.setOnItemClickListener((parent,view,pos,id)->checks[pos]=choices.isItemChecked(pos));
+        panel.addView(choices,new LinearLayout.LayoutParams(-1,0,1));
+        LinearLayout actions=new LinearLayout(this);actions.setOrientation(LinearLayout.HORIZONTAL);
+        Button cancel=new Button(this),removeButton=new Button(this),saveButton=new Button(this);
+        cancel.setText("İPTAL");removeButton.setText("SEÇİLENLERİ SİL");saveButton.setText("KAYDET");
+        for(Button button:new Button[]{cancel,removeButton,saveButton}){
+            button.setTextSize(12);button.setFocusable(true);actions.addView(button,new LinearLayout.LayoutParams(0,dp(48),1));
+        }
+        panel.addView(actions,new LinearLayout.LayoutParams(-1,-2));
+        android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this).setTitle("Kayıtlı listelerden seç").setView(panel).create();
+        cancel.setOnClickListener(v->dialog.dismiss());
+        removeButton.setOnClickListener(v->{
+            Set<String> remove=new LinkedHashSet<>();for(int i=0;i<ids.size();i++)if(checks[i])remove.add(ids.get(i));
+            if(remove.isEmpty()){Toast.makeText(this,"Önce liste seçin.",Toast.LENGTH_SHORT).show();return;}
+            confirmDelete(remove,()->{dialog.dismiss();chooseExportFolders();});
+        });
+        saveButton.setOnClickListener(v->{
+            Set<String> chosen=new LinkedHashSet<>();for(int i=0;i<ids.size();i++)if(checks[i])chosen.add(ids.get(i));
+            if(chosen.isEmpty()){Toast.makeText(this,"Önce liste seçin.",Toast.LENGTH_SHORT).show();return;}
+            dialog.dismiss();exportFolders(chosen,"Seçilen listeler ("+chosen.size()+")");
+        });
+        dialog.show();if(dialog.getWindow()!=null)dialog.getWindow().setLayout((int)(getResources().getDisplayMetrics().widthPixels*.88f),(int)(getResources().getDisplayMetrics().heightPixels*.82f));
+        choices.requestFocus();
     }
     private void exportFolders(Set<String> ids,String title){
         if(!storageOK){Toast.makeText(this,"Kayıtlar okunamadı.",Toast.LENGTH_LONG).show();return;}
@@ -439,7 +469,7 @@ public class MainActivity extends Activity {
         if(ScanService.running)startService(new Intent(this,ScanService.class).setAction(ScanService.STOP));
         else status.setText("Aktif tarama yok.");
     }
-    private final Runnable refresh=new Runnable(){public void run(){if(!visible)return;status.setText(ScanService.status);timer.postDelayed(this,1000);}};
+    private final Runnable refresh=new Runnable(){public void run(){if(!visible)return;String next=ScanService.status;if(!android.text.TextUtils.equals(status.getText(),next))status.setText(next);timer.postDelayed(this,1000);}};
     @Override protected void onStart(){super.onStart();visible=true;if(preview.getHolder().getSurface().isValid())ScanService.setPreview(preview.getHolder().getSurface());timer.post(refresh);}
     @Override protected void onStop(){visible=false;timer.removeCallbacks(refresh);ScanService.setPreview(null);super.onStop();}
 
