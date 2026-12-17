@@ -90,10 +90,16 @@ public class PlayerService extends Service {
         switch (msg.what) {
 
             case PLAY:
-                release();
+                boolean clean = release();
 
                 client = msg.replyTo;
                 token = msg.arg1;
+                if (!clean) {
+                    active = true;
+                    errorDetail = "SYSTEM: ReleaseFailure";
+                    finish(generation, "error", 0, 0);
+                    return true;
+                }
 
                 play(msg.getData());
                 return true;
@@ -176,7 +182,7 @@ public class PlayerService extends Service {
 
             player.setOnErrorListener((p, w, e) -> {
                 if (!active || g != generation || p != player) return true;
-                errorDetail = "MediaPlayer what=" + w + " extra=" + e;
+                errorDetail = (w == MediaPlayer.MEDIA_ERROR_SERVER_DIED ? "SYSTEM: " : "") + "MediaPlayer what=" + w + " extra=" + e;
                 finish(g, "error", 0, 0);
                 return true;
             });
@@ -185,14 +191,14 @@ public class PlayerService extends Service {
                 finish(g, "error", 0, 0));
 
             player.setOnPreparedListener(p -> {
-                if (!active || g != generation) return;
+                if (!active || g != generation || p != player) return;
 
                 try {
                     p.start();
                     sample(g, 0, -1, 0);
 
                 } catch (Exception e) {
-                    errorDetail = e.getClass().getSimpleName();
+                    errorDetail = (e instanceof IllegalStateException ? "SYSTEM: " : "") + e.getClass().getSimpleName();
                     finish(g, "error", 0, 0);
                 }
             });
@@ -204,7 +210,7 @@ public class PlayerService extends Service {
                 SystemClock.uptimeMillis() + 60000);
 
         } catch (Exception e) {
-            errorDetail = e.getClass().getSimpleName();
+            errorDetail = (e instanceof IllegalStateException ? "SYSTEM: " : "") + e.getClass().getSimpleName();
             finish(g, "error", 0, 0);
         }
     }
@@ -261,7 +267,7 @@ public class PlayerService extends Service {
                     bad);
 
             } catch (Exception e) {
-                errorDetail = e.getClass().getSimpleName();
+                errorDetail = (e instanceof IllegalStateException ? "SYSTEM: " : "") + e.getClass().getSimpleName();
                 finish(g, "error", 0, 0);
             }
 
@@ -277,6 +283,11 @@ public class PlayerService extends Service {
         if (!active || g != generation) return;
 
         active = false;
+        boolean clean = release();
+        if (!clean) {
+            result = "error";
+            errorDetail = "SYSTEM: ReleaseFailure";
+        }
 
         Message reply =
             Message.obtain(null, RESULT);
@@ -299,10 +310,11 @@ public class PlayerService extends Service {
             }
 
         } catch (RemoteException ignored) {}
-        finally { release(); }
+        finally { client = null; }
     }
 
-    private void release() {
+    private boolean release() {
+        boolean clean = true;
 
         active = false;
         generation++;
@@ -316,27 +328,29 @@ public class PlayerService extends Service {
         try {
             if (old != null) {
 
-                old.setOnPreparedListener(null);
-                old.setOnErrorListener(null);
-                old.setOnCompletionListener(null);
-
+                // release directly: listener cleanup must not prevent release.
                 old.release();
             }
 
-        } catch (Exception ignored) {
-
+        } catch (Exception e) {
+            clean = false;
+            android.util.Log.w("DilekciPlayer", "Release: " + e.getClass().getSimpleName());
         } finally {
 
             if (preview != null) {
                 try {
                     preview.release();
-                } catch (Exception ignored) {}
+                } catch (Exception e) {
+                    clean = false;
+                    android.util.Log.w("DilekciPlayer", "Surface release: " + e.getClass().getSimpleName());
+                }
 
                 preview = null;
             }
 
             disarm();
         }
+        return clean;
     }
 
     @Override
