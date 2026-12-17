@@ -59,7 +59,12 @@ public class ScanService extends Service {
         boolean had=inFlight;inFlight=false;token++;disconnect();
         if(had){
             recoveries++;checkingRecovery=true;consecutiveErrors=0;
-            if(++systemRetries>2){end("Sistem kurtarılamadı; mevcut kanal başarısız sayılmadı."+counters());return;}
+            if(++systemRetries>2){
+                if(currentUrl==null){end("Sistem kurtarılamadı."+counters());return;}
+                // Preserve a distinct, durable outcome; never export as a passed channel.
+                finish("system_deferred",0,0);
+                return;
+            }
         }else if(++connectionFailures>=3){end("Oynatıcı bağlantısı kurulamadı."+counters());return;}
         update(reason+" | "+index+"/"+total+counters());
         handler.postDelayed(this::connect,1500);
@@ -80,7 +85,7 @@ public class ScanService extends Service {
     private final LinkedHashMap<String,String> passed=new LinkedHashMap<>();
     private final Map<String,String> bestUrl=new HashMap<>();
     private final Map<String,Long> bestQuality=new HashMap<>();
-    private int duplicates;
+    private int duplicates, systemDeferred;
     private String channelKey(String name,String url){
         String key=name.toLowerCase(Locale.ROOT).trim().replaceAll("\\s+"," ");
         key=key.replaceAll("(?:[ _-]+(?:uhd|fhd|hd|sd|4k|2160p|1080p|720p|480p))+$", "").trim();
@@ -89,7 +94,7 @@ public class ScanService extends Service {
     private int total;
     private String currentUrl, currentName;
     private int index, token, failed, lowQuality, stalled, timedOut, saveErrors;
-    private String counters(){return " | Başarılı: "+passed.size()+" | Hata: "+failed+" | Tekrarlanan: "+duplicates+" | Düşük kalite: "+lowQuality+" | Takılan: "+stalled+" | Zaman aşımı: "+timedOut+" | Kayıt hatası: "+saveErrors+" | Kurtarma: "+recoveries+(lastDetail.isEmpty()?"":" | Oynatıcı: "+lastDetail)+(lastSaveError.isEmpty()?"":" | Kayıt: "+lastSaveError);}
+    private String counters(){return " | Başarılı: "+passed.size()+" | Hata: "+failed+" | Tekrarlanan: "+duplicates+" | Düşük kalite: "+lowQuality+" | Takılan: "+stalled+" | Zaman aşımı: "+timedOut+" | Sistem hatası: "+systemDeferred+" | Kayıt hatası: "+saveErrors+" | Kurtarma: "+recoveries+(lastDetail.isEmpty()?"":" | Oynatıcı: "+lastDetail)+(lastSaveError.isEmpty()?"":" | Kayıt: "+lastSaveError);}
     private Uri exportUri;
     private String exportName;
     public static void setPreview(Surface s){
@@ -122,7 +127,7 @@ public class ScanService extends Service {
     private void begin(){
         if(destroyed||!running)return;
         token++;disconnect();inFlight=false;recoveries=connectionFailures=consecutiveErrors=0;checkingRecovery=false;lastDetail=lastSaveError="";
-        closeStore();passed.clear();bestUrl.clear();bestQuality.clear();retryCount=dirtyCount=systemRetries=0;currentUrl=currentName=null;dirty=false;lastSavedAt=SystemClock.elapsedRealtime();index=0;duplicates=0;failed=lowQuality=stalled=timedOut=saveErrors=0;exportUri=null;exportName="DILEKCI_BASARILI_"+System.currentTimeMillis()+".m3u";
+        closeStore();passed.clear();bestUrl.clear();bestQuality.clear();retryCount=dirtyCount=systemRetries=0;currentUrl=currentName=null;dirty=false;lastSavedAt=SystemClock.elapsedRealtime();index=0;duplicates=systemDeferred=0;failed=lowQuality=stalled=timedOut=saveErrors=0;exportUri=null;exportName="DILEKCI_BASARILI_"+System.currentTimeMillis()+".m3u";
         try {
             store=new ScanStore(this);
             if(!store.hasPending()) store.replaceQueue(new File(getFilesDir(),"scan_queue.m3u"));
@@ -172,6 +177,7 @@ public class ScanService extends Service {
         handler.postDelayed(this::next,250);
     }
     private void recordResult(String result,int width,int height,String u,String name){
+        if("system_deferred".equals(result)){systemDeferred++;return;}
         if("ok".equals(result)&&height>=720){
             String key=channelKey(name,u);long quality=(long)height*100000L+width;
             String previous=bestUrl.get(key);
