@@ -131,7 +131,7 @@ public class MainActivity extends Activity {
                         try(InputStream stream=connection.getInputStream(); ByteArrayOutputStream out=new ByteArrayOutputStream()) {
                             byte[] buffer=new byte[8192]; int n;
                             while((n=stream.read(buffer))!=-1) {
-                                if(out.size()+n>5*1024*1024) throw new IOException("Liste 5 MB sınırını aşıyor.");
+                                if(out.size()+n>16*1024*1024) throw new IOException("Liste 16 MB sınırını aşıyor.");
                                 out.write(buffer,0,n);
                             }
                             bytes=out.toByteArray();
@@ -143,7 +143,7 @@ public class MainActivity extends Activity {
                     LinkedHashMap<String,String> channels=new LinkedHashMap<>();
                     String name=null;
                     if(directHls) channels.put(url.toExternalForm(),"HLS yayın");
-                    if(!directHls) for(String raw:text.split("\\r?\\n")) {
+                    if(!directHls) try(BufferedReader reader=new BufferedReader(new StringReader(text))) {String raw;while((raw=reader.readLine())!=null) {
                         String line=raw.trim();
                         if(line.startsWith("#EXTINF:")) { int comma=line.indexOf(','); name=comma>=0?line.substring(comma+1).trim():"Kanal"; }
                         else if(!line.isEmpty()&&!line.startsWith("#")) {
@@ -155,6 +155,7 @@ public class MainActivity extends Activity {
                             }
                             name=null;
                         }
+                    }
                     }
                     if(channels.isEmpty()) throw new IOException("Kanal adresi bulunamadı.");
                     try(FileOutputStream file=openFileOutput("indirilen_liste.m3u",MODE_PRIVATE)) { file.write(bytes); }
@@ -347,6 +348,10 @@ public class MainActivity extends Activity {
         for(int i=0;i<ids.size();i++)labels[i]=ids.get(i)+" ("+saved.get(ids.get(i)).size()+")";
         new android.app.AlertDialog.Builder(this).setTitle("Dışa aktarılacak listeleri seç")
             .setMultiChoiceItems(labels,checks,(d,i,checked)->checks[i]=checked)
+            .setNeutralButton("Seçilenleri sil",(d,w)->{
+                Set<String> remove=new LinkedHashSet<>();for(int i=0;i<ids.size();i++)if(checks[i])remove.add(ids.get(i));
+                confirmDelete(remove,this::chooseExportFolders);
+            })
             .setNegativeButton("İptal",null).setPositiveButton("Devam",(d,w)->{
                 Set<String> idsChosen=new LinkedHashSet<>();for(int i=0;i<ids.size();i++)if(checks[i])idsChosen.add(ids.get(i));
                 exportFolders(idsChosen,"Seçilen listeler ("+idsChosen.size()+")");
@@ -354,9 +359,18 @@ public class MainActivity extends Activity {
     }
     private void exportFolders(Set<String> ids,String title){
         if(!storageOK){Toast.makeText(this,"Kayıtlar okunamadı.",Toast.LENGTH_LONG).show();return;}
-        LinkedHashMap<String,String> channels=new LinkedHashMap<>();
-        for(String id:ids){Map<String,String> entries=saved.get(id);if(entries!=null)for(Map.Entry<String,String> e:entries.entrySet())if(validStream(e.getKey()))channels.putIfAbsent(e.getKey(),e.getValue());}
-        confirmExport(channels,title,"LISTE");
+        if(ScanService.running||preparingScan)return;
+        ArrayList<Map<String,String>> sources=new ArrayList<>();
+        for(String id:ids){Map<String,String> entries=saved.get(id);if(entries!=null)sources.add(entries);}
+        preparingScan=true;
+        new Thread(()->{
+            LinkedHashMap<String,String> channels=new LinkedHashMap<>();String failure=null;
+            try{for(Map<String,String> entries:sources)for(Map.Entry<String,String> e:entries.entrySet()){
+                if(validStream(e.getKey()))channels.putIfAbsent(e.getKey(),e.getValue());
+                if(channels.size()>MAX_SCAN_CHANNELS)throw new IOException("Kanal sınırı");
+            }}catch(Exception e){failure="En fazla 50.000 kanal dışa aktarılabilir veya liste okunamadı.";}
+            final String error=failure;runOnUiThread(()->{preparingScan=false;if(isDestroyed()||isFinishing())return;if(error!=null){Toast.makeText(this,error,Toast.LENGTH_LONG).show();return;}confirmExport(channels,title,"LISTE");});
+        }).start();
     }
     private void loadExportScan(int mode,String title){
         if(ScanService.running||preparingScan)return;
@@ -454,16 +468,29 @@ public class MainActivity extends Activity {
     private final LinkedHashSet<String> selected=new LinkedHashSet<>();
     private boolean storageOK=true;
     private void loadFolders(){
-        File f=new File(getFilesDir(),"folders75.json"); if(!f.exists())return;
-        try(FileInputStream in=new FileInputStream(f)){
-            JSONObject obj=new JSONObject(new String(bounded(in,64*1024*1024),StandardCharsets.UTF_8));
-            Iterator<String> keys=obj.keys(); while(keys.hasNext()) {String id=keys.next(); JSONObject entries=obj.getJSONObject(id); LinkedHashMap<String,String> map=new LinkedHashMap<>(); Iterator<String> urls=entries.keys(); while(urls.hasNext()){String u=urls.next();map.put(u,entries.getString(u));} saved.put(id,map);}
-        }catch(Exception e){storageOK=false; result.setText("Klasör dosyası okunamadı; üzerine yazılmayacak.");}
+        android.util.AtomicFile file=new android.util.AtomicFile(new File(getFilesDir(),"folders75.json"));
+        if(!file.getBaseFile().exists()&&!new File(getFilesDir(),"folders75.json.bak").exists())return;
+        LinkedHashMap<String,LinkedHashMap<String,String>> loaded=new LinkedHashMap<>();
+        try(FileInputStream in=file.openRead();android.util.JsonReader reader=new android.util.JsonReader(new InputStreamReader(in,StandardCharsets.UTF_8))){
+            if(in.getChannel().size()>64L*1024*1024)throw new IOException("Boyut sınırı");
+            reader.beginObject();while(reader.hasNext()){
+                String id=reader.nextName();LinkedHashMap<String,String> entries=new LinkedHashMap<>();
+                reader.beginObject();while(reader.hasNext()){String url=reader.nextName();entries.put(url,reader.nextString());}reader.endObject();loaded.put(id,entries);
+            }reader.endObject();if(reader.peek()!=android.util.JsonToken.END_DOCUMENT)throw new IOException("Liste biçimi");
+            saved.putAll(loaded);
+        }catch(Exception e){storageOK=false;result.setText("Klasör dosyası okunamadı; üzerine yazılmayacak.");}
     }
     private boolean persist(){
         if(!storageOK)return false;
-        android.util.AtomicFile file=new android.util.AtomicFile(new File(getFilesDir(),"folders75.json")); FileOutputStream out=null;
-        try{JSONObject obj=new JSONObject(); for(String id:saved.keySet())obj.put(id,new JSONObject(saved.get(id))); byte[] bytes=obj.toString().getBytes(StandardCharsets.UTF_8); if(bytes.length>64*1024*1024)throw new IOException(); out=file.startWrite();out.write(bytes);file.finishWrite(out);return true;}catch(Exception e){if(out!=null)file.failWrite(out);return false;}
+        android.util.AtomicFile file=new android.util.AtomicFile(new File(getFilesDir(),"folders75.json"));FileOutputStream out=null;
+        try{
+            out=file.startWrite();final FileOutputStream target=out;
+            OutputStream limited=new OutputStream(){long count;public void write(int b)throws IOException{if(++count>64L*1024*1024)throw new IOException("Boyut sınırı");target.write(b);}public void write(byte[] b,int off,int len)throws IOException{if(count+len>64L*1024*1024)throw new IOException("Boyut sınırı");target.write(b,off,len);count+=len;}public void flush()throws IOException{target.flush();}};
+            android.util.JsonWriter writer=new android.util.JsonWriter(new BufferedWriter(new OutputStreamWriter(limited,StandardCharsets.UTF_8)));
+            writer.beginObject();for(Map.Entry<String,LinkedHashMap<String,String>> folder:saved.entrySet()){
+                writer.name(folder.getKey()).beginObject();for(Map.Entry<String,String> e:folder.getValue().entrySet())writer.name(e.getKey()).value(e.getValue());writer.endObject();
+            }writer.endObject();writer.flush();file.finishWrite(out);return true;
+        }catch(Exception e){if(out!=null)file.failWrite(out);return false;}
     }
     private void addFolder(String title,LinkedHashMap<String,String> entries){
         if(entries.isEmpty()){result.setText("Uygun yayın bulunamadı.");return;}
@@ -645,10 +672,14 @@ public class MainActivity extends Activity {
         addText(left,"OK: Liste seçimi | →: Kanallar",12);
         LinearLayout right=new LinearLayout(this);right.setOrientation(LinearLayout.VERTICAL);right.setPadding(dp(8),0,0,0);body.addView(right,new LinearLayout.LayoutParams(0,-1,3));
         TextView heading=addText(right,"KANALLAR",14);
-        ScrollView scroll=new ScrollView(this);scroll.setFocusable(true);scroll.setFocusableInTouchMode(true);right.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
-        TextView names=new TextView(this);names.setTextColor(Color.WHITE);names.setTextSize(14);names.setPadding(dp(10),dp(8),dp(10),dp(8));scroll.addView(names,new ScrollView.LayoutParams(-1,-2));
+        ListView scroll=new ListView(this);scroll.setFocusable(true);scroll.setFocusableInTouchMode(true);right.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        ArrayList<String> names=new ArrayList<>();
+        BaseAdapter channelAdapter=new BaseAdapter(){
+            public int getCount(){return names.size();}public Object getItem(int p){return names.get(p);}public long getItemId(int p){return p;}
+            public android.view.View getView(int p,android.view.View old,android.view.ViewGroup parent){TextView row=old instanceof TextView?(TextView)old:new TextView(MainActivity.this);row.setTextColor(Color.WHITE);row.setTextSize(14);row.setPadding(dp(10),dp(8),dp(10),dp(8));row.setText((p+1)+". "+names.get(p));return row;}
+        };scroll.setAdapter(channelAdapter);
         final int[] current={0};
-        java.util.function.IntConsumer display=index->{if(index<0||index>=labels.size())return;current[0]=index;String label=labels.get(index);Map<String,String> channels=groups.get(label);heading.setText(label+" — "+channels.size()+" kayıt");StringBuilder text=new StringBuilder();int n=0;for(String name:channels.values())text.append(++n).append(". ").append(name).append('\n');names.setText(text.toString());scroll.scrollTo(0,0);list.setItemChecked(index,true);};
+        java.util.function.IntConsumer display=index->{if(index<0||index>=labels.size())return;if(current[0]==index&&!names.isEmpty())return;current[0]=index;String label=labels.get(index);Map<String,String> channels=groups.get(label);heading.setText(label+" — "+channels.size()+" kayıt");names.clear();names.addAll(channels.values());channelAdapter.notifyDataSetChanged();scroll.setSelection(0);list.setItemChecked(index,true);};
         list.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){public void onItemSelected(android.widget.AdapterView<?> parent,android.view.View view,int position,long id){display.accept(position);}public void onNothingSelected(android.widget.AdapterView<?> parent){}});
         final android.app.AlertDialog[] browser={null};
         list.setOnItemClickListener((parent,view,position,id)->{
@@ -668,7 +699,7 @@ public class MainActivity extends Activity {
         Button close=dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE);close.setFocusable(true);close.setFocusableInTouchMode(true);close.setTextColor(Color.WHITE);
         for(android.view.View view:new android.view.View[]{list,scroll,close}){browserFocus(view,false);view.setOnFocusChangeListener((v,focused)->browserFocus(v,focused));}
         list.setOnKeyListener((v,key,event)->{if(event.getAction()==android.view.KeyEvent.ACTION_DOWN&&key==android.view.KeyEvent.KEYCODE_DPAD_RIGHT){scroll.requestFocus();return true;}return false;});
-        scroll.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:list.requestFocus();list.setSelection(current[0]);return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:close.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:scroll.smoothScrollBy(0,dp(72));return true;case android.view.KeyEvent.KEYCODE_DPAD_UP:scroll.smoothScrollBy(0,-dp(72));return true;default:return false;}});
+        scroll.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:list.requestFocus();list.setSelection(current[0]);return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:close.requestFocus();return true;default:return false;}});
         close.setOnKeyListener((v,key,event)->{if(event.getAction()==android.view.KeyEvent.ACTION_DOWN&&key==android.view.KeyEvent.KEYCODE_DPAD_LEFT){scroll.requestFocus();return true;}return false;});
         display.accept(0);list.requestFocus();list.setSelection(0);
     }
