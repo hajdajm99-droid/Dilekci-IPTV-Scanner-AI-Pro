@@ -26,6 +26,7 @@ public class PlayerService extends Service {
     private int token;
     private int generation;
     private boolean active;
+    private boolean restartPending;
     private long playDeadline;
     private String errorDetail = "";
     private final Object timerTag = new Object();
@@ -85,7 +86,7 @@ public class PlayerService extends Service {
     }
 
     private boolean receive(Message msg) {
-        if (destroyed) return true;
+        if (destroyed || restartPending) return true;
 
         switch (msg.what) {
 
@@ -105,7 +106,7 @@ public class PlayerService extends Service {
                 return true;
 
             case STOP:
-                release();
+                if (!release()) restartPlayerProcess();
                 return true;
 
             case PREVIEW:
@@ -311,6 +312,15 @@ public class PlayerService extends Service {
 
         } catch (RemoteException ignored) {}
         finally { client = null; }
+        if (errorDetail.startsWith("SYSTEM: ")) restartPlayerProcess();
+    }
+
+    private void restartPlayerProcess() {
+        if (Build.VERSION.SDK_INT >= 28 &&
+                (getPackageName() + ":player").equals(Application.getProcessName())) {
+            restartPending = true;
+            android.os.Process.killProcess(android.os.Process.myPid());
+        }
     }
 
     private boolean release() {
