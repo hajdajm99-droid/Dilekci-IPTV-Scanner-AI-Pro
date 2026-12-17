@@ -291,9 +291,25 @@ public class MainActivity extends Activity {
         if(ScanService.running||preparingScan){result.setText("Önce mevcut taramayı durdurun.");return;}
         if(!visible){status.setText("Taramayı başlatmak için uygulamayı açın.");return;}
         ArrayList<Map<String,String>> sources=new ArrayList<>();for(String id:selected)if(saved.containsKey(id))sources.add(saved.get(id));
-        if(sources.isEmpty()){status.setText("Önce yayın listesi yükleyin.");return;}
-        preparingScan=true;result.setText("Liste kontrol ediliyor...");
+        preparingScan=true;result.setText("Yarım kalan tarama kontrol ediliyor...");
         new Thread(()->{
+            boolean pending;
+            try(ScanStore scanStore=new ScanStore(this)){
+                pending=scanStore.hasPending();
+            }catch(Exception e){
+                runOnUiThread(()->{preparingScan=false;if(!isDestroyed()&&!isFinishing())result.setText("SQLite kontrol hatası; kayıtlar değiştirilmedi.");});return;
+            }
+            if(pending){
+                runOnUiThread(()->{
+                    preparingScan=false;
+                    if(isDestroyed()||isFinishing()||!visible||ScanService.running)return;
+                    result.setText("Yarım kalan tarama devam ettiriliyor.");
+                    try{Intent i=new Intent(this,ScanService.class).setAction(ScanService.START);if(android.os.Build.VERSION.SDK_INT>=26)startForegroundService(i);else startService(i);}catch(Exception e){result.setText("Servis başlatılamadı.");}
+                });return;
+            }
+            if(sources.isEmpty()){
+                runOnUiThread(()->{preparingScan=false;if(!isDestroyed()&&!isFinishing()){renderFolders();result.append("\nÖnce yayın listesi seçin.");}});return;
+            }
             android.util.AtomicFile file=new android.util.AtomicFile(new File(getFilesDir(),"scan_queue.m3u"));FileOutputStream stream=null;
             int count=0,invalid=0;String error=null;
             try{stream=file.startWrite();BufferedWriter out=new BufferedWriter(new OutputStreamWriter(stream,StandardCharsets.UTF_8));out.write("#EXTM3U\n");HashSet<String> seen=new HashSet<>();
