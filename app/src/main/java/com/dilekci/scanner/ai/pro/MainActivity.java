@@ -256,9 +256,9 @@ public class MainActivity extends Activity {
             if(in==null)throw new IOException("Dosya açılamadı");
             BufferedInputStream buffered=new BufferedInputStream(in);buffered.mark(8);
             byte[] magic=new byte[7];int magicCount=0;while(magicCount<magic.length){int n=buffered.read(magic,magicCount,magic.length-magicCount);if(n<0)break;magicCount+=n;}buffered.reset();
-            boolean archive=magicCount>=4&&magic[0]==80&&magic[1]==75 || magicCount>=7&&magic[0]==82&&magic[1]==97&&magic[2]==114&&magic[3]==33&&magic[4]==26&&magic[5]==7;
+            boolean isArchive=magicCount>=4&&magic[0]==80&&magic[1]==75 || magicCount>=7&&magic[0]==82&&magic[1]==97&&magic[2]==114&&magic[3]==33&&magic[4]==26&&magic[5]==7;
             LinkedHashMap<String,String> found=new LinkedHashMap<>();
-            if(!archive){
+            if(!isArchive){
                 InputStream limited=new FilterInputStream(buffered){long count;private void check(int n)throws IOException{if(n>0&&(count+=n)>16L*1024*1024)throw new IOException("Boyut sınırı");}public int read()throws IOException{int n=super.read();if(n>=0)check(1);return n;}public int read(byte[] b,int off,int len)throws IOException{int n=super.read(b,off,len);check(n);return n;}};
                 try(BufferedReader reader=new BufferedReader(new InputStreamReader(limited,StandardCharsets.UTF_8))){String raw,name="Kanal";while((raw=reader.readLine())!=null){
                     if(raw.contains("#EXT-X-"))throw new IOException("Kanal bulunamadı");
