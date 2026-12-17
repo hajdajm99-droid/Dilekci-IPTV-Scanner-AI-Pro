@@ -20,6 +20,8 @@ import java.text.Normalizer;
 public class MainActivity extends Activity {
     private android.view.SurfaceView preview;
     private boolean visible;
+    private static final int MAX_SCAN_CHANNELS=50000;
+    private boolean preparingScan=false;
     private TextView status;
     private TextView result;
     private String lastResearchReport="Henüz araştırma sonucu yok.";
@@ -28,10 +30,18 @@ public class MainActivity extends Activity {
         ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] b=new byte[8192];int n;
         while((n=in.read(b))!=-1){if(out.size()+n>limit)throw new IOException("Boyut sınırı");out.write(b,0,n);}return out.toByteArray();
     }
+    private boolean validStream(String value){
+        if(value==null || value.length()>16384)return false;
+        try{java.net.URI u=new java.net.URI(value);return ("https".equalsIgnoreCase(u.getScheme())||"http".equalsIgnoreCase(u.getScheme()))&&u.getHost()!=null;}catch(Exception e){return false;}
+    }
     private void parseLocal(byte[] bytes,LinkedHashMap<String,String> found){
         String text=new String(bytes,StandardCharsets.UTF_8);String name="Kanal";
         if(text.contains("#EXT-X-"))return;
-        for(String raw:text.split("\\r?\\n")){String line=raw.trim();if(line.startsWith("#EXTINF:")){int comma=line.indexOf(',');name=comma<0?"Kanal":line.substring(comma+1);}else if(line.startsWith("https://")){found.putIfAbsent(line,name);name="Kanal";}}
+        try(BufferedReader reader=new BufferedReader(new StringReader(text))){String raw;while((raw=reader.readLine())!=null){
+            String line=raw.replace("\uFEFF", "").trim();
+            if(line.startsWith("#EXTINF:")){int comma=line.indexOf(',');name=comma<0?"Kanal":line.substring(comma+1).trim();}
+            else if(!line.isEmpty()&&!line.startsWith("#")){if(validStream(line))found.putIfAbsent(line,name.isEmpty()?"Kanal":name);name="Kanal";}
+        }}catch(IOException ignored){}
     }
 
     @Override public void onCreate(Bundle state) {
@@ -128,7 +138,7 @@ public class MainActivity extends Activity {
                         }
                     } finally { connection.disconnect(); }
                     String text=new String(bytes,StandardCharsets.UTF_8).replaceFirst("^\\uFEFF", "");
-                    if(!text.trim().startsWith("#EXTM3U")) throw new IOException("Geçerli M3U başlığı bulunamadı.");
+                    // Missing playlist header is repaired in the parsed copy.
                     boolean directHls=text.contains("#EXT-X-");
                     LinkedHashMap<String,String> channels=new LinkedHashMap<>();
                     String name=null;
@@ -141,7 +151,7 @@ public class MainActivity extends Activity {
                             try { channel=new URL(url,line); } catch(Exception e){name=null;continue;}
                             if("https".equalsIgnoreCase(channel.getProtocol())||"http".equalsIgnoreCase(channel.getProtocol())) {
                                 String key=channel.toExternalForm();
-                                if(!channels.containsKey(key)) channels.put(key,name==null||name.isEmpty()?"Kanal":name);
+                                if(validStream(key)&&!channels.containsKey(key)) channels.put(key,name==null||name.isEmpty()?"Kanal":name);
                             }
                             name=null;
                         }
@@ -278,21 +288,26 @@ public class MainActivity extends Activity {
         }
     }
     private void startScan(){
-        if(ScanService.running){result.setText("Önce mevcut taramayı durdurun.");return;}
-        LinkedHashMap<String,String> queue=new LinkedHashMap<>(); for(String id:selected) if(saved.containsKey(id)) queue.putAll(saved.get(id));
-        if(queue.isEmpty()){status.setText("Önce yayın listesi yükleyin.");return;}
+        if(ScanService.running||preparingScan){result.setText("Önce mevcut taramayı durdurun.");return;}
         if(!visible){status.setText("Taramayı başlatmak için uygulamayı açın.");return;}
-        try (BufferedWriter out=new BufferedWriter(new OutputStreamWriter(openFileOutput("scan_queue.m3u",MODE_PRIVATE),StandardCharsets.UTF_8))){
-            out.write("#EXTM3U\n");
-            for(Map.Entry<String,String> e:queue.entrySet()){
-                out.write("#EXTINF:-1,"+e.getValue().replace('\n',' ').replace('\r',' ')+"\n"+e.getKey()+"\n");
-            }
-        }catch(Exception e){status.setText("Liste hazırlanamadı.");return;}
-        queue.clear();
-        try{
-            Intent i=new Intent(this,ScanService.class).setAction(ScanService.START);
-            if(android.os.Build.VERSION.SDK_INT>=26)startForegroundService(i);else startService(i);
-        }catch(Exception e){status.setText("Servis başlatılamadı.");}
+        ArrayList<Map<String,String>> sources=new ArrayList<>();for(String id:selected)if(saved.containsKey(id))sources.add(saved.get(id));
+        if(sources.isEmpty()){status.setText("Önce yayın listesi yükleyin.");return;}
+        preparingScan=true;result.setText("Liste kontrol ediliyor...");
+        new Thread(()->{
+            android.util.AtomicFile file=new android.util.AtomicFile(new File(getFilesDir(),"scan_queue.m3u"));FileOutputStream stream=null;
+            int count=0,invalid=0;String error=null;
+            try{stream=file.startWrite();BufferedWriter out=new BufferedWriter(new OutputStreamWriter(stream,StandardCharsets.UTF_8));out.write("#EXTM3U\n");HashSet<String> seen=new HashSet<>();
+                for(Map<String,String> source:sources)for(Map.Entry<String,String> e:source.entrySet()){
+                    String url=e.getKey().trim();if(!validStream(url)){invalid++;continue;}if(!seen.add(url))continue;
+                    if(++count>MAX_SCAN_CHANNELS)throw new IOException("En fazla 50.000 kanal seçin.");
+                    String name=e.getValue()==null?"Kanal":e.getValue().replace('\n',' ').replace('\r',' ').trim();
+                    out.write("#EXTINF:-1,"+(name.isEmpty()?"Kanal":name)+"\n"+url+"\n");
+                }
+                if(count==0)throw new IOException("Geçerli kanal yok.");out.flush();file.finishWrite(stream);stream=null;
+            }catch(Exception e){if(stream!=null)file.failWrite(stream);error=e.getMessage()==null?"Liste hazırlanamadı.":e.getMessage();}
+            final String failure=error;final int accepted=count,rejected=invalid;
+            runOnUiThread(()->{preparingScan=false;if(isDestroyed()||isFinishing())return;if(failure!=null){result.setText(failure);return;}if(!visible){result.setText("Liste hazır; taramayı tekrar başlatın.");return;}result.setText("Hazır: "+accepted+" | Geçersiz: "+rejected);try{Intent i=new Intent(this,ScanService.class).setAction(ScanService.START);if(android.os.Build.VERSION.SDK_INT>=26)startForegroundService(i);else startService(i);}catch(Exception e){result.setText("Servis başlatılamadı.");}});
+        }).start();
     }
     private void stopScan(){
         if(ScanService.running)startService(new Intent(this,ScanService.class).setAction(ScanService.STOP));
@@ -352,8 +367,12 @@ public class MainActivity extends Activity {
         if(selected.size()<2){result.setText("En az iki klasör seçin.");return;} LinkedHashMap<String,String> combined=new LinkedHashMap<>();for(String id:selected)if(saved.containsKey(id))combined.putAll(saved.get(id));addFolder("Birleştirilmiş liste",combined);
     }
     private void deleteFolders(){
-        if(selected.isEmpty())return; final Set<String> ids=new LinkedHashSet<>(selected);
-        new android.app.AlertDialog.Builder(this).setTitle("Seçilen klasörler silinsin mi?").setMessage("Dışa aktarılan M3U dosyaları silinmez.").setNegativeButton("İptal",null).setPositiveButton("Sil",(d,w)->{LinkedHashMap<String,LinkedHashMap<String,String>> backup=new LinkedHashMap<>(saved);for(String id:ids)saved.remove(id);if(!persist()){saved.clear();saved.putAll(backup);result.setText("Silme kaydedilemedi.");return;}selected.removeAll(ids);renderFolders();}).show();
+        if(selected.isEmpty())return; confirmDelete(new LinkedHashSet<>(selected),null);
+    }
+    private void confirmDelete(Set<String> ids,Runnable after){
+        if(ScanService.running||preparingScan){result.setText("Önce taramayı durdurun.");return;}
+        if(ids.isEmpty()){Toast.makeText(this,"Silinecek liste seçin.",Toast.LENGTH_SHORT).show();return;}
+        new android.app.AlertDialog.Builder(this).setTitle("Seçilen klasörler silinsin mi?").setMessage("Dışa aktarılan M3U dosyaları silinmez.").setNegativeButton("İptal",null).setPositiveButton("Sil",(d,w)->{LinkedHashMap<String,LinkedHashMap<String,String>> backup=new LinkedHashMap<>(saved);for(String id:ids)saved.remove(id);if(!persist()){saved.clear();saved.putAll(backup);result.setText("Silme kaydedilemedi.");return;}selected.removeAll(ids);renderFolders();if(after!=null)after.run();}).show();
     }
     // PocketPal: only the configured local endpoint; never follow redirects.
     private static final String AI_BASE="http://192.168.1.100:8080";
@@ -513,6 +532,7 @@ public class MainActivity extends Activity {
         final int[] current={0};
         java.util.function.IntConsumer display=index->{if(index<0||index>=labels.size())return;current[0]=index;String label=labels.get(index);Map<String,String> channels=groups.get(label);heading.setText(label+" — "+channels.size()+" kayıt");StringBuilder text=new StringBuilder();int n=0;for(String name:channels.values())text.append(++n).append(". ").append(name).append('\n');names.setText(text.toString());scroll.scrollTo(0,0);list.setItemChecked(index,true);};
         list.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){public void onItemSelected(android.widget.AdapterView<?> parent,android.view.View view,int position,long id){display.accept(position);}public void onNothingSelected(android.widget.AdapterView<?> parent){}});
+        final android.app.AlertDialog[] browser={null};
         list.setOnItemClickListener((parent,view,position,id)->{
             display.accept(position);
             ArrayList<String> ids=groupIds.get(labels.get(position));
@@ -520,11 +540,12 @@ public class MainActivity extends Activity {
             for(int i=0;i<ids.size();i++){String folderId=ids.get(i);titles[i]=folderId+" ("+saved.get(folderId).size()+")";checks[i]=selected.contains(folderId);}
             new android.app.AlertDialog.Builder(this).setTitle(labels.get(position)+" — Liste seçimi")
                 .setMultiChoiceItems(titles,checks,(d,which,checked)->checks[which]=checked)
+                .setNeutralButton("Seçilenleri sil",(d,w)->{Set<String> remove=new LinkedHashSet<>();for(int i=0;i<ids.size();i++)if(checks[i])remove.add(ids.get(i));confirmDelete(remove,()->{if(browser[0]!=null)browser[0].dismiss();showCountryBrowser();});})
                 .setNegativeButton("İptal",null)
                 .setPositiveButton("Uygula",(d,w)->{for(int i=0;i<ids.size();i++){if(checks[i])selected.add(ids.get(i));else selected.remove(ids.get(i));}renderFolders();adapter.notifyDataSetChanged();})
                 .show();
         });
-        android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this).setTitle("ÜLKELER VE KANALLAR").setView(body).setPositiveButton("Kapat",null).create();dialog.show();
+        android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this).setTitle("ÜLKELER VE KANALLAR").setView(body).setPositiveButton("Kapat",null).create();browser[0]=dialog;dialog.show();
         if(dialog.getWindow()!=null)dialog.getWindow().setLayout((int)(getResources().getDisplayMetrics().widthPixels*.88f),(int)(getResources().getDisplayMetrics().heightPixels*.82f));
         Button close=dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE);close.setFocusable(true);close.setFocusableInTouchMode(true);close.setTextColor(Color.WHITE);
         for(android.view.View view:new android.view.View[]{list,scroll,close}){browserFocus(view,false);view.setOnFocusChangeListener((v,focused)->browserFocus(v,focused));}
