@@ -170,7 +170,10 @@ public class MainActivity extends Activity {
         Button stop=new Button(this); stop.setText("TARAMAYI DURDUR"); addFixedButton(layout,stop); stop.setOnClickListener(v -> {stopScan();});
         Button merge=new Button(this); merge.setText("SEÇİLENLERİ BİRLEŞTİR"); addFixedButton(layout,merge); merge.setOnClickListener(v->mergeFolders());
         Button delete=new Button(this); delete.setText("SEÇİLENLERİ SİL"); addFixedButton(layout,delete); delete.setOnClickListener(v->deleteFolders());
-        Button researchResults=new Button(this); researchResults.setText("ARAŞTIRMA SONUÇLARI"); addFixedButton(layout,researchResults); researchResults.setOnClickListener(v->showResearchResults());
+        LinearLayout exportRow=new LinearLayout(this); exportRow.setOrientation(LinearLayout.HORIZONTAL);
+        layout.addView(exportRow,new LinearLayout.LayoutParams(-1,dp(34)));
+        Button researchResults=new Button(this); researchResults.setText("ARAŞTIRMA SONUÇLARI"); researchResults.setTextSize(11); researchResults.setMaxLines(2); exportRow.addView(researchResults,new LinearLayout.LayoutParams(0,-1,1)); researchResults.setOnClickListener(v->showResearchResults());
+        Button exportLast=new Button(this); exportLast.setText("SON TARAMA LİSTESİNİ DIŞA AKTAR"); exportLast.setTextSize(11); exportLast.setMaxLines(2); exportRow.addView(exportLast,new LinearLayout.LayoutParams(0,-1,1)); exportLast.setOnClickListener(v->exportLastScan());
         Button countryBrowser=new Button(this); countryBrowser.setText("ÜLKELER VE KANALLAR"); addFixedButton(layout,countryBrowser);
         countryBrowser.setOnClickListener(v->showCountryBrowser());
         ScrollView scroll=new ScrollView(this); scroll.setFillViewport(true); scroll.setFocusable(true); scroll.addView(result,new ScrollView.LayoutParams(-1,-2));
@@ -325,6 +328,51 @@ public class MainActivity extends Activity {
             runOnUiThread(()->{preparingScan=false;if(isDestroyed()||isFinishing())return;if(failure!=null){result.setText(failure);return;}if(!visible){result.setText("Liste hazır; taramayı tekrar başlatın.");return;}result.setText("Hazır: "+accepted+" | Geçersiz: "+rejected);try{Intent i=new Intent(this,ScanService.class).setAction(ScanService.START);if(android.os.Build.VERSION.SDK_INT>=26)startForegroundService(i);else startService(i);}catch(Exception e){result.setText("Servis başlatılamadı.");}});
         }).start();
     }
+    private void exportLastScan(){
+        if(ScanService.running||preparingScan){Toast.makeText(this,"Önce taramanın bitmesini bekleyin.",Toast.LENGTH_LONG).show();return;}
+        new android.app.AlertDialog.Builder(this).setTitle("Son tarama listesini dışa aktar")
+            .setMessage("Yalnızca dışa aktarma ve erişim izniniz olan yayınlar için kullanın. Dosya özel yayın adresleri içerebilir; paylaşmayın.")
+            .setNegativeButton("İptal",null).setPositiveButton("Kaydet",(d,w)->{
+                if(ScanService.running||preparingScan)return;
+                if(android.os.Build.VERSION.SDK_INT<29){Toast.makeText(this,"Bu özellik Android 10 ve üzeri içindir.",Toast.LENGTH_LONG).show();return;}
+                preparingScan=true;
+                new Thread(()->{
+                    Uri dest=null; String message;
+                    try{
+                        android.util.AtomicFile source=new android.util.AtomicFile(new File(getFilesDir(),"scan_queue.m3u"));
+                        String filename="DILEKCI_SON_TARAMA_"+System.currentTimeMillis()+".m3u";
+                        int count=0;
+                        try(BufferedReader in=new BufferedReader(new InputStreamReader(source.openRead(),StandardCharsets.UTF_8))){
+                            if(!"#EXTM3U".equals(in.readLine()))throw new IOException("Liste biçimi");
+                            android.content.ContentValues values=new android.content.ContentValues();
+                            values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,filename);
+                            values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"audio/x-mpegurl");
+                            values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,android.os.Environment.DIRECTORY_DOWNLOADS);
+                            values.put(android.provider.MediaStore.MediaColumns.IS_PENDING,1);
+                            dest=getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,values);
+                            if(dest==null)throw new IOException("Dosya oluşturulamadı");
+                            try(OutputStream stream=getContentResolver().openOutputStream(dest,"w")){
+                                if(stream==null)throw new IOException("Dosya açılamadı");
+                                try(BufferedWriter out=new BufferedWriter(new OutputStreamWriter(stream,StandardCharsets.UTF_8))){
+                                    out.write("#EXTM3U\n");String name,line;
+                                    while((name=in.readLine())!=null){
+                                        line=in.readLine();if(!name.startsWith("#EXTINF:")||!validStream(line))throw new IOException("Liste biçimi");
+                                        if(++count>MAX_SCAN_CHANNELS)throw new IOException("Kanal sınırı");
+                                        out.write(name);out.newLine();out.write(line);out.newLine();
+                                    }
+                                    if(count==0)throw new IOException("Liste boş");
+                                }
+                            }
+                        }
+                        android.content.ContentValues ready=new android.content.ContentValues();ready.put(android.provider.MediaStore.MediaColumns.IS_PENDING,0);
+                        if(getContentResolver().update(dest,ready,null,null)!=1)throw new IOException("Kayıt tamamlanamadı");
+                        message="İndirilenler: "+filename+" | Kanal: "+count;
+                    }catch(Exception e){if(dest!=null)try{getContentResolver().delete(dest,null,null);}catch(Exception ignored){}message="Son tarama listesi dışa aktarılamadı. Mevcut kayıtlar değiştirilmedi.";}
+                    final String report=message;runOnUiThread(()->{preparingScan=false;if(!isDestroyed()&&!isFinishing()){renderFolders();result.append("\n"+report);new android.app.AlertDialog.Builder(this).setTitle("M3U dışa aktarma").setMessage(report).setPositiveButton("Kapat",null).show();}});
+                }).start();
+            }).show();
+    }
+
     private void stopScan(){
         if(ScanService.running)startService(new Intent(this,ScanService.class).setAction(ScanService.STOP));
         else status.setText("Aktif tarama yok.");
