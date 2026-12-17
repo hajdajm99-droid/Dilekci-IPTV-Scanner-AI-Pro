@@ -5,6 +5,7 @@ import android.content.ContentValues;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
+import android.database.sqlite.SQLiteStatement;
 
 /** Private, durable scan queue. All writes should run on the scan worker. */
 public final class ScanStore extends SQLiteOpenHelper {
@@ -37,7 +38,8 @@ public final class ScanStore extends SQLiteOpenHelper {
             db.delete("job", null, null);
             int count = 0;
             String name = "Kanal";
-            try (java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.InputStreamReader(new java.io.FileInputStream(source), java.nio.charset.StandardCharsets.UTF_8))) {
+            try (SQLiteStatement insert = db.compileStatement("INSERT OR IGNORE INTO queue(url,name) VALUES (?,?)");
+                 java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.InputStreamReader(new java.io.FileInputStream(source), java.nio.charset.StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = reader.readLine()) != null) {
                     line = line.replace("\uFEFF", "").trim();
@@ -45,9 +47,9 @@ public final class ScanStore extends SQLiteOpenHelper {
                         int comma = line.indexOf(',');
                         name = comma < 0 ? "Kanal" : line.substring(comma + 1).trim();
                     } else if (line.startsWith("https://") || line.startsWith("http://")) {
-                        ContentValues v = new ContentValues();
-                        v.put("url", line); v.put("name", name.isEmpty() ? "Kanal" : name);
-                        if (db.insertWithOnConflict("queue", null, v, SQLiteDatabase.CONFLICT_IGNORE) != -1) {
+                        insert.bindString(1, line);
+                        insert.bindString(2, name.isEmpty() ? "Kanal" : name);
+                        if (insert.executeInsert() != -1) {
                             if (++count > 50000) throw new java.io.IOException("En fazla 50.000 kanal");
                         }
                         name = "Kanal";
