@@ -335,7 +335,7 @@ public class MainActivity extends Activity {
                     String url=e.getKey().trim();if(!validStream(url)){invalid++;continue;}if(!seen.add(url))continue;
                     if(++count>MAX_SCAN_CHANNELS)throw new IOException("En fazla 50.000 kanal seçin.");
                     String name=e.getValue()==null?"Kanal":e.getValue().replace('\n',' ').replace('\r',' ').trim();
-                    out.write("#EXTINF:-1,"+(name.isEmpty()?"Kanal":name)+"\n"+url+"\n");
+                    out.write("#EXTINF:-1,");out.write(name.isEmpty()?"Kanal":name);out.write('\n');out.write(url);out.write('\n');
                 }
                 if(count==0)throw new IOException("Geçerli kanal yok.");out.flush();file.finishWrite(stream);stream=null;
             }catch(Exception e){if(stream!=null)file.failWrite(stream);error=e.getMessage()==null?"Liste hazırlanamadı.":e.getMessage();}
@@ -523,9 +523,12 @@ public class MainActivity extends Activity {
         }catch(Exception e){if(out!=null)file.failWrite(out);return false;}
     }
     private void addFolder(String title,LinkedHashMap<String,String> entries){
+        addFolderOwned(title,new LinkedHashMap<>(entries));
+    }
+    private void addFolderOwned(String title,LinkedHashMap<String,String> entries){
         if(entries.isEmpty()){result.setText("Uygun yayın bulunamadı.");return;}
         String id=title+" - "+new java.text.SimpleDateFormat("dd.MM HH:mm:ss",Locale.ROOT).format(new Date())+" - "+UUID.randomUUID().toString().substring(0,8);
-        saved.put(id,new LinkedHashMap<>(entries)); if(!persist()){saved.remove(id);result.setText("Klasör kaydedilemedi.");return;} selected.clear();selected.add(id);renderFolders();
+        saved.put(id,entries); if(!persist()){saved.remove(id);result.setText("Klasör kaydedilemedi.");return;} selected.clear();selected.add(id);renderFolders();
     }
     private void renderFolders(){
         if(!storageOK)return;
@@ -539,7 +542,36 @@ public class MainActivity extends Activity {
         result.setText("Toplam kanal: "+totalChannels+" | Seçilen kanal: "+selectedChannels+"\nKlasör: "+saved.size()+" | Liste seçimi: ÜLKELER VE KANALLAR");
     }
     private void mergeFolders(){
-        if(selected.size()<2){result.setText("En az iki klasör seçin.");return;} LinkedHashMap<String,String> combined=new LinkedHashMap<>();for(String id:selected)if(saved.containsKey(id))combined.putAll(saved.get(id));addFolder("Birleştirilmiş liste",combined);
+        if(ScanService.running||preparingScan){result.setText("Önce mevcut taramayı durdurun.");return;}
+        if(!storageOK){result.setText("Kayıtlar okunamadı.");return;}
+        ArrayList<Map<String,String>> sources=new ArrayList<>();
+        for(String id:selected){Map<String,String> entries=saved.get(id);if(entries!=null)sources.add(entries);}
+        if(sources.size()<2){result.setText("En az iki klasör seçin.");return;}
+        new android.app.AlertDialog.Builder(this).setTitle("Çoklu liste birleştirme")
+            .setMessage(sources.size()+" liste seçildi. Orijinal listeler korunur. Yalnızca erişim ve test izniniz olan yayınları tarayın. Yarım kalan tarama varsa önce o devam eder.")
+            .setNegativeButton("İptal",null)
+            .setNeutralButton("Yeni liste kaydet",(d,w)->mergeAndSave(sources))
+            .setPositiveButton("Birleştir ve tara",(d,w)->startScan()).show();
+    }
+    private void mergeAndSave(ArrayList<Map<String,String>> sources){
+        if(ScanService.running||preparingScan)return;
+        preparingScan=true;result.setText("Listeler birleştiriliyor...");
+        new Thread(()->{
+            LinkedHashMap<String,String> combined=new LinkedHashMap<>();
+            String failure=null;
+            try{
+                for(Map<String,String> source:sources)for(Map.Entry<String,String> e:source.entrySet()){
+                    combined.put(e.getKey(),e.getValue());
+                    if(combined.size()>MAX_SCAN_CHANNELS)throw new IOException("En fazla 50.000 kanal birleştirilebilir.");
+                }
+            }catch(Exception e){failure=e.getMessage()==null?"Listeler birleştirilemedi.":e.getMessage();}
+            final String error=failure;
+            runOnUiThread(()->{
+                preparingScan=false;if(isDestroyed()||isFinishing())return;
+                if(error!=null){result.setText(error);return;}
+                addFolderOwned("Birleştirilmiş liste",combined);
+            });
+        }).start();
     }
     private void deleteFolders(){
         if(selected.isEmpty())return; confirmDelete(new LinkedHashSet<>(selected),null);
