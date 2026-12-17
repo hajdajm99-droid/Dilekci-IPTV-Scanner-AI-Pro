@@ -361,7 +361,13 @@ public class MainActivity extends Activity {
     private void renderFolders(){
         if(!storageOK)return;
         selected.retainAll(saved.keySet());
-        result.setText("Klasör: "+saved.size()+" | Seçilen: "+selected.size()+"\nListe seçimi: ÜLKELER VE KANALLAR");
+        long totalChannels=0, selectedChannels=0;
+        for(Map.Entry<String,LinkedHashMap<String,String>> folder:saved.entrySet()){
+            int count=folder.getValue().size();
+            totalChannels+=count;
+            if(selected.contains(folder.getKey()))selectedChannels+=count;
+        }
+        result.setText("Toplam kanal: "+totalChannels+" | Seçilen kanal: "+selectedChannels+"\nKlasör: "+saved.size()+" | Liste seçimi: ÜLKELER VE KANALLAR");
     }
     private void mergeFolders(){
         if(selected.size()<2){result.setText("En az iki klasör seçin.");return;} LinkedHashMap<String,String> combined=new LinkedHashMap<>();for(String id:selected)if(saved.containsKey(id))combined.putAll(saved.get(id));addFolder("Birleştirilmiş liste",combined);
