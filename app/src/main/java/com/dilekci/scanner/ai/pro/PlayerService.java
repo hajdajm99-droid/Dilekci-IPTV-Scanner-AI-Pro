@@ -28,6 +28,7 @@ public class PlayerService extends Service {
     private boolean active;
     private long playDeadline;
     private String errorDetail = "";
+    private final Object timerTag = new Object();
 
     private volatile long deadline;
     private volatile boolean destroyed;
@@ -174,6 +175,7 @@ public class PlayerService extends Service {
             }
 
             player.setOnErrorListener((p, w, e) -> {
+                if (!active || g != generation || p != player) return true;
                 errorDetail = "MediaPlayer what=" + w + " extra=" + e;
                 finish(g, "error", 0, 0);
                 return true;
@@ -197,9 +199,9 @@ public class PlayerService extends Service {
 
             player.prepareAsync();
 
-            handler.postDelayed(() ->
-                finish(g, "timeout", 0, 0),
-                60000);
+            handler.postAtTime(() ->
+                finish(g, "timeout", 0, 0), timerTag,
+                SystemClock.uptimeMillis() + 60000);
 
         } catch (Exception e) {
             errorDetail = e.getClass().getSimpleName();
@@ -213,7 +215,7 @@ public class PlayerService extends Service {
             int last,
             int misses) {
 
-        handler.postDelayed(() -> {
+        handler.postAtTime(() -> {
 
             if (!active ||
                 g != generation ||
@@ -263,7 +265,7 @@ public class PlayerService extends Service {
                 finish(g, "error", 0, 0);
             }
 
-        }, 2000);
+        }, timerTag, SystemClock.uptimeMillis() + 2000);
     }
 
     private void finish(
@@ -291,20 +293,20 @@ public class PlayerService extends Service {
 
         reply.setData(data);
 
-        release();
-
         try {
             if (client != null) {
                 client.send(reply);
             }
 
         } catch (RemoteException ignored) {}
+        finally { release(); }
     }
 
     private void release() {
 
         active = false;
         generation++;
+        handler.removeCallbacksAndMessages(timerTag);
 
         MediaPlayer old = player;
         player = null;
