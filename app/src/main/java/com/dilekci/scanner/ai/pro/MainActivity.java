@@ -173,7 +173,7 @@ public class MainActivity extends Activity {
         Button delete=new Button(this); delete.setText("SEÇİLENLERİ SİL"); addFixedButton(layout,delete); delete.setOnClickListener(v->deleteFolders());
         LinearLayout exportRow=new LinearLayout(this); exportRow.setOrientation(LinearLayout.HORIZONTAL);
         layout.addView(exportRow,new LinearLayout.LayoutParams(-1,dp(34)));
-        Button researchResults=new Button(this); researchResults.setText("ARAŞTIRMA SONUÇLARI"); researchResults.setTextSize(11); researchResults.setMaxLines(2); exportRow.addView(researchResults,new LinearLayout.LayoutParams(0,-1,1)); researchResults.setOnClickListener(v->showResearchResults());
+        Button researchResults=new Button(this); researchResults.setText("TARAMA SONUÇ ÇİZELGESİ"); researchResults.setTextSize(11); researchResults.setMaxLines(2); exportRow.addView(researchResults,new LinearLayout.LayoutParams(0,-1,1)); researchResults.setOnClickListener(v->showScanReport());
         Button exportLast=new Button(this); exportLast.setText("M3U DIŞA AKTAR"); exportLast.setTextSize(11); exportLast.setMaxLines(2); exportRow.addView(exportLast,new LinearLayout.LayoutParams(0,-1,1)); exportLast.setOnClickListener(v->exportLastScan());
         Button countryBrowser=new Button(this); countryBrowser.setText("ÜLKELER VE KANALLAR"); addFixedButton(layout,countryBrowser);
         countryBrowser.setOnClickListener(v->showCountryBrowser());
@@ -797,6 +797,145 @@ public class MainActivity extends Activity {
         close.setOnKeyListener((v,key,event)->{if(event.getAction()==android.view.KeyEvent.ACTION_DOWN&&key==android.view.KeyEvent.KEYCODE_DPAD_LEFT){scroll.requestFocus();return true;}return false;});
         display.accept(0);list.requestFocus();list.setSelection(0);
     }
+    // Scan reports contain aggregate counts only, never channel URLs or account credentials.
+    private File scanReportDirectory(){return new File(getFilesDir(),"scan_reports_v10");}
+    private String readScanReport(){
+        try(ScanStore store=new ScanStore(this);
+            android.database.Cursor c=store.getReadableDatabase().rawQuery(
+                "SELECT j.total,j.done,j.exported,COUNT(q.id),"+
+                "COALESCE(SUM(CASE WHEN q.result='ok' AND q.height>=720 THEN 1 ELSE 0 END),0),"+
+                "COALESCE(SUM(CASE WHEN q.result='low' OR (q.result='ok' AND COALESCE(q.height,0)<720) THEN 1 ELSE 0 END),0),"+
+                "COALESCE(SUM(CASE WHEN q.result='error' THEN 1 ELSE 0 END),0),"+
+                "COALESCE(SUM(CASE WHEN q.result='stalled' THEN 1 ELSE 0 END),0),"+
+                "COALESCE(SUM(CASE WHEN q.result='timeout' THEN 1 ELSE 0 END),0),"+
+                "COALESCE(SUM(CASE WHEN q.result='system_deferred' THEN 1 ELSE 0 END),0) "+
+                "FROM job j LEFT JOIN queue q ON q.result IS NOT NULL WHERE j.id=1 GROUP BY j.id",null)){
+            if(!c.moveToFirst())return null;
+            int total=c.getInt(0),done=c.getInt(1),exported=c.getInt(2),recorded=c.getInt(3);
+            int passed=c.getInt(4),low=c.getInt(5),errors=c.getInt(6),stalled=c.getInt(7),timeout=c.getInt(8),system=c.getInt(9);
+            int other=Math.max(0,recorded-passed-low-errors-stalled-timeout-system);
+            String state=done>=total?(exported!=0?"Tamamlandı / M3U kaydedildi":"Tamamlandı / M3U kaydı bekliyor"):(ScanService.running?"Tarama sürüyor":"Durduruldu / devam edilebilir");
+            return "DİLEKÇİ IPTV SCANNER AI PRO — TARAMA RAPORU\n"+
+                new java.text.SimpleDateFormat("dd.MM.yyyy HH:mm:ss",Locale.ROOT).format(new Date())+"\n"+
+                "Durum: "+state+"\n\n"+
+                "Toplam kanal : "+total+"\nTaranan : "+done+"\nKalan : "+Math.max(0,total-done)+
+                "\nİlerleme : %"+(total>0?Math.min(100,100L*done/total):0)+"\n\n"+
+                "Kaliteyi geçen (ham) : "+passed+"\nDüşük kalite : "+low+"\nAçılmayan / hata : "+errors+
+                "\nTakılan : "+stalled+"\nZaman aşımı : "+timeout+"\nSistem hatası : "+system+"\nDiğer : "+other+
+                "\n\nSQLite kayıt sayısı : "+recorded+
+                (recorded==done?"\nSayaç tutarlılığı : Uyumlu":"\nSayaç tutarlılığı : Kontrol gerekli")+
+                "\n\nNot: Sayılar SQLite ham sonuçlarıdır. Tekrar ayıklaması sonrası M3U sayısı farklı olabilir.";
+        }catch(Exception e){throw new IllegalStateException("SQLite raporu okunamadı",e);}
+    }
+    private File saveScanReport(String report)throws IOException{
+        File dir=scanReportDirectory();
+        if(!dir.isDirectory()&&!dir.mkdirs()&&!dir.isDirectory())throw new IOException("Rapor klasörü açılamadı");
+        File dest=new File(dir,"rapor_"+System.currentTimeMillis()+"_"+UUID.randomUUID().toString().substring(0,8)+".txt");
+        android.util.AtomicFile file=new android.util.AtomicFile(dest);
+        FileOutputStream out=null;
+        try{out=file.startWrite();out.write(report.getBytes(StandardCharsets.UTF_8));file.finishWrite(out);out=null;return dest;}
+        catch(IOException|RuntimeException e){if(out!=null)file.failWrite(out);throw e;}
+    }
+    private boolean isSavedScanReport(File file)throws IOException{
+        return file!=null&&file.getCanonicalFile().getParentFile().equals(scanReportDirectory().getCanonicalFile())&&
+            file.getName().startsWith("rapor_")&&file.getName().endsWith(".txt")&&file.isFile();
+    }
+    private String savedScanReportText(File file)throws IOException{
+        if(!isSavedScanReport(file))throw new IOException("Rapor bulunamadı");
+        try(InputStream in=new FileInputStream(file)){return new String(bounded(in,16384),StandardCharsets.UTF_8);}
+    }
+    private void showScanReport(){
+        LinearLayout body=new LinearLayout(this);body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(8),dp(8),dp(8),dp(8));body.setBackgroundColor(Color.rgb(15,23,42));
+        TextView header=addText(body,"Güncel SQLite sonuçları",14);
+        ScrollView scroll=new ScrollView(this);scroll.setFocusable(true);scroll.setFillViewport(true);scroll.setMinimumHeight(dp(120));
+        TextView table=new TextView(this);table.setTextColor(Color.WHITE);table.setTextSize(15);table.setPadding(dp(10),dp(8),dp(10),dp(8));
+        scroll.addView(table,new ScrollView.LayoutParams(-1,-2));body.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        LinearLayout row1=new LinearLayout(this),row2=new LinearLayout(this);
+        body.addView(row1,new LinearLayout.LayoutParams(-1,dp(44)));body.addView(row2,new LinearLayout.LayoutParams(-1,dp(44)));
+        Button refresh=new Button(this),save=new Button(this),history=new Button(this),remove=new Button(this),send=new Button(this),research=new Button(this);
+        Button[] buttons={refresh,save,history,remove,send,research};
+        String[] labels={"GÜNCELLE","KAYDET","KAYITLAR","SİL","GÖNDER","ARAŞTIRMA"};
+        for(int i=0;i<buttons.length;i++){
+            Button button=buttons[i];button.setText(labels[i]);button.setTextSize(12);button.setMaxLines(2);
+            button.setPadding(dp(3),0,dp(3),0);button.setFocusable(true);
+            (i<3?row1:row2).addView(button,new LinearLayout.LayoutParams(0,-1,1));
+        }
+        android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this).setTitle("TARAMA SONUÇ ÇİZELGESİ").setView(body).setPositiveButton("Kapat",null).create();
+        final String[] shown={null};final File[] chosen={null};final boolean[] busy={false};
+        Runnable updateButtons=()->{
+            refresh.setEnabled(!busy[0]);history.setEnabled(!busy[0]);research.setEnabled(!busy[0]);
+            save.setEnabled(!busy[0]&&shown[0]!=null&&chosen[0]==null);
+            remove.setEnabled(!busy[0]&&chosen[0]!=null);send.setEnabled(!busy[0]&&shown[0]!=null);
+        };
+        java.util.function.Consumer<File> load=file->{
+            if(busy[0])return;
+            busy[0]=true;shown[0]=null;chosen[0]=null;table.setText("Rapor hazırlanıyor...");updateButtons.run();
+            new Thread(()->{
+                String value=null,error=null;
+                try{value=file==null?readScanReport():savedScanReportText(file);}catch(Exception e){error="Rapor okunamadı. Mevcut kayıtlar değiştirilmedi.";}
+                final String report=value,message=error;
+                runOnUiThread(()->{
+                    if(isDestroyed()||isFinishing()||!dialog.isShowing())return;
+                    busy[0]=false;shown[0]=report;chosen[0]=report==null?null:file;
+                    header.setText(chosen[0]==null?"Güncel SQLite sonuçları":"Kayıtlı tarama raporu");
+                    table.setText(message!=null?message:report==null?"Henüz tarama sonucu yok.":report);
+                    scroll.scrollTo(0,0);updateButtons.run();
+                });
+            },"DilekciReportRead").start();
+        };
+        refresh.setOnClickListener(v->load.accept(null));
+        save.setOnClickListener(v->{
+            if(busy[0]||shown[0]==null||chosen[0]!=null)return;
+            final String report=shown[0];busy[0]=true;updateButtons.run();
+            new Thread(()->{
+                File savedFile=null;try{savedFile=saveScanReport(report);}catch(Exception ignored){}
+                final File created=savedFile;
+                runOnUiThread(()->{
+                    if(isDestroyed()||isFinishing()||!dialog.isShowing())return;
+                    busy[0]=false;
+                    if(created!=null){chosen[0]=created;header.setText("Kayıtlı tarama raporu");}
+                    Toast.makeText(this,created!=null?"Rapor kaydedildi.":"Rapor kaydedilemedi.",Toast.LENGTH_SHORT).show();updateButtons.run();
+                });
+            },"DilekciReportSave").start();
+        });
+        history.setOnClickListener(v->{
+            if(busy[0])return;
+            File[] files=scanReportDirectory().listFiles((dir,name)->name.startsWith("rapor_")&&name.endsWith(".txt"));
+            if(files==null||files.length==0){Toast.makeText(this,"Kayıtlı rapor yok.",Toast.LENGTH_SHORT).show();return;}
+            Arrays.sort(files,Comparator.comparingLong(File::lastModified).reversed().thenComparing(File::getName));
+            String[] names=new String[files.length];
+            java.text.SimpleDateFormat date=new java.text.SimpleDateFormat("dd.MM.yyyy HH:mm:ss",Locale.ROOT);
+            for(int i=0;i<files.length;i++)names[i]=date.format(new Date(files[i].lastModified()))+" — Rapor "+(i+1);
+            new android.app.AlertDialog.Builder(this).setTitle("KAYITLI TARAMA RAPORLARI").setItems(names,(d,which)->load.accept(files[which])).setNegativeButton("İptal",null).show();
+        });
+        remove.setOnClickListener(v->{
+            final File file=chosen[0];if(busy[0]||file==null)return;
+            new android.app.AlertDialog.Builder(this).setTitle("Rapor silinsin mi?")
+                .setMessage("Yalnızca seçili rapor silinir. Kanal listeleri ve SQLite tarama kayıtları korunur.")
+                .setNegativeButton("İptal",null).setPositiveButton("Sil",(d,w)->{
+                    if(busy[0]||!file.equals(chosen[0]))return;
+                    boolean deleted=false;try{if(isSavedScanReport(file))deleted=file.delete();}catch(Exception ignored){}
+                    if(deleted){Toast.makeText(this,"Rapor silindi.",Toast.LENGTH_SHORT).show();load.accept(null);}
+                    else Toast.makeText(this,"Rapor silinemedi.",Toast.LENGTH_SHORT).show();
+                }).show();
+        });
+        send.setOnClickListener(v->{
+            if(busy[0]||shown[0]==null)return;
+            Intent share=new Intent(Intent.ACTION_SEND);share.setType("text/plain");
+            share.putExtra(Intent.EXTRA_SUBJECT,"Dilekçi tarama sonuç raporu");share.putExtra(Intent.EXTRA_TEXT,shown[0]);
+            try{startActivity(Intent.createChooser(share,"Raporu gönder"));}catch(Exception e){Toast.makeText(this,"Paylaşım uygulaması bulunamadı.",Toast.LENGTH_SHORT).show();}
+        });
+        research.setOnClickListener(v->{if(busy[0])return;dialog.dismiss();showResearchResults();});
+        dialog.show();
+        if(dialog.getWindow()!=null)dialog.getWindow().setLayout((int)(getResources().getDisplayMetrics().widthPixels*.92f),(int)(getResources().getDisplayMetrics().heightPixels*.88f));
+        Button close=dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE);
+        for(Button button:buttons)button.setOnFocusChangeListener((v,focused)->{browserFocus(v,focused);button.setTextColor(Color.WHITE);});
+        close.setOnFocusChangeListener((v,focused)->{browserFocus(v,focused);close.setTextColor(Color.WHITE);});
+        updateButtons.run();load.accept(null);
+        scroll.requestFocus();
+    }
+
     private void showResearchResults(){
         ScrollView scroll=new ScrollView(this);
         scroll.setFocusable(true); scroll.setFocusableInTouchMode(true);
