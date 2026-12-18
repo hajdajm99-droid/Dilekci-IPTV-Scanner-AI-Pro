@@ -27,7 +27,8 @@ public class ScanService extends Service {
     private String lastDetail="", lastSaveError="";
     private boolean checkingRecovery;
     private int retryCount, dirtyCount, systemRetries;
-    private long lastSavedAt;
+    private long lastSavedAt, nextExportAttemptAt;
+    private int exportFailureStreak;
     private boolean dirty;
     private final Runnable deadline = () -> recover("Oynatıcı zaman aşımı");
     private Messenger replies;
@@ -86,9 +87,12 @@ public class ScanService extends Service {
     private final Map<String,String> bestUrl=new HashMap<>();
     private final Map<String,Long> bestQuality=new HashMap<>();
     private int duplicates, systemDeferred;
+    // Same channel identity rules; compile patterns once instead of once per result.
+    private static final java.util.regex.Pattern CHANNEL_SPACE=java.util.regex.Pattern.compile("\\s+");
+    private static final java.util.regex.Pattern CHANNEL_QUALITY=java.util.regex.Pattern.compile("(?:[ _-]+(?:uhd|fhd|hd|sd|4k|2160p|1080p|720p|480p))+$");
     private String channelKey(String name,String url){
-        String key=name.toLowerCase(Locale.ROOT).trim().replaceAll("\\s+"," ");
-        key=key.replaceAll("(?:[ _-]+(?:uhd|fhd|hd|sd|4k|2160p|1080p|720p|480p))+$", "").trim();
+        String key=CHANNEL_SPACE.matcher(name.toLowerCase(Locale.ROOT).trim()).replaceAll(" ");
+        key=CHANNEL_QUALITY.matcher(key).replaceAll("").trim();
         return key.isEmpty()||key.equals("kanal") ? "url:"+url : "name:"+key;
     }
     private int total;
@@ -127,7 +131,7 @@ public class ScanService extends Service {
     private void begin(){
         if(destroyed||!running)return;
         token++;disconnect();inFlight=false;recoveries=connectionFailures=consecutiveErrors=0;checkingRecovery=false;lastDetail=lastSaveError="";
-        closeStore();passed.clear();bestUrl.clear();bestQuality.clear();retryCount=dirtyCount=systemRetries=0;currentUrl=currentName=null;dirty=false;lastSavedAt=SystemClock.elapsedRealtime();index=0;duplicates=systemDeferred=0;failed=lowQuality=stalled=timedOut=saveErrors=0;exportUri=null;exportName="DILEKCI_BASARILI_"+System.currentTimeMillis()+".m3u";
+        closeStore();passed.clear();bestUrl.clear();bestQuality.clear();retryCount=dirtyCount=systemRetries=0;currentUrl=currentName=null;dirty=false;lastSavedAt=SystemClock.elapsedRealtime();nextExportAttemptAt=0;exportFailureStreak=0;index=0;duplicates=systemDeferred=0;failed=lowQuality=stalled=timedOut=saveErrors=0;exportUri=null;exportName="DILEKCI_BASARILI_"+System.currentTimeMillis()+".m3u";
         try {
             store=new ScanStore(this);
             if(!store.hasPending()) store.replaceQueue(new File(getFilesDir(),"scan_queue.m3u"));
@@ -171,7 +175,7 @@ public class ScanService extends Service {
         }
         try{store.complete(currentId,result,width,height);}catch(Exception e){end("SQLite kayıt hatası; kanal beklemede."+counters());return;}
         recordResult(result,width,height,currentUrl,currentName);
-        if(dirtyCount>=25 || SystemClock.elapsedRealtime()-lastSavedAt>=60000) flushResults();
+        maybeFlushResults();
         currentUrl=null;currentName=null;index++;
         if(consecutiveErrors>=3){consecutiveErrors=0;recoveries++;disconnect();handler.postDelayed(this::connect,1500);return;}
         handler.postDelayed(this::next,250);
@@ -191,31 +195,52 @@ public class ScanService extends Service {
             }
         }else{failed++;if("low".equals(result))lowQuality++;if("stalled".equals(result))stalled++;if("timeout".equals(result))timedOut++;}
     }
+    private void maybeFlushResults(){
+        if(!dirty)return;
+        long now=SystemClock.elapsedRealtime();
+        if(now<nextExportAttemptAt)return;
+        // SQLite is committed for every channel; only the full M3U snapshot is batched.
+        int count=passed.size();
+        int batch=count>=20000?250:count>=5000?100:25;
+        long interval=count>=20000?180000L:count>=5000?120000L:60000L;
+        if(dirtyCount>=batch||now-lastSavedAt>=interval)flushResults(false);
+    }
     private void completeJob(){
         dirty=true;
-        flushResults();
-        if(!dirty){try{store.markExported();}catch(Exception e){end("SQLite dışa aktarma işareti kaydedilemedi."+counters());return;}}
-        end("Bitti: "+index+"/"+total+counters());
+        flushResults(true);
+        if(!dirty){try{store.markExported();}catch(Exception e){end("SQLite dışa aktarma işareti kaydedilemedi."+counters(),false);return;}}
+        end("Bitti: "+index+"/"+total+counters(),false);
     }
-    private void flushResults(){
+    private void flushResults(boolean force){
         if(!dirty)return;
-        try{save();dirty=false;dirtyCount=0;lastSavedAt=SystemClock.elapsedRealtime();lastSaveError="";}catch(Exception e){saveErrors++;lastSaveError=e.getClass().getSimpleName();}
+        if(!force&&SystemClock.elapsedRealtime()<nextExportAttemptAt)return;
+        try{
+            save();dirty=false;dirtyCount=0;lastSavedAt=SystemClock.elapsedRealtime();
+            lastSaveError="";exportFailureStreak=0;nextExportAttemptAt=0;
+        }catch(Exception e){
+            saveErrors++;lastSaveError=e.getClass().getSimpleName();
+            exportFailureStreak=Math.min(3,exportFailureStreak+1);
+            // Avoid retrying a failed external file write after every channel.
+            nextExportAttemptAt=SystemClock.elapsedRealtime()+(30000L<<(exportFailureStreak-1));
+        }
     }
     private void save()throws IOException{
         if(Build.VERSION.SDK_INT>=29){if(exportUri==null){ContentValues v=new ContentValues();v.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,exportName);v.put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"audio/x-mpegurl");v.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,Environment.DIRECTORY_DOWNLOADS);exportUri=getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,v);}if(exportUri==null)throw new IOException();try(OutputStream o=getContentResolver().openOutputStream(exportUri,"wt")){if(o==null)throw new IOException();writePassed(o);}}
         else try(FileOutputStream o=openFileOutput(exportName,MODE_PRIVATE)){writePassed(o);}
     }
     private void writePassed(OutputStream stream)throws IOException{
-        BufferedWriter writer=new BufferedWriter(new OutputStreamWriter(stream,StandardCharsets.UTF_8));
+        BufferedWriter writer=new BufferedWriter(new OutputStreamWriter(stream,StandardCharsets.UTF_8),32768);
         writer.write("#EXTM3U\n");
         for(Map.Entry<String,String> e:passed.entrySet()){
             writer.write("#EXTINF:-1,");writer.write(e.getValue().replace('\n',' ').replace('\r',' '));writer.write('\n');writer.write(e.getKey());writer.write('\n');
         }
         writer.flush();
     }
-    private void end(String s){
+    private void end(String s){end(s,true);}
+    private void end(String s,boolean flushOnExit){
         running=false;token++;inFlight=false;handler.removeCallbacksAndMessages(null);
-        flushResults();if(dirty)s+=" | Son kayıt başarısız: "+lastSaveError;
+        if(flushOnExit)flushResults(true);
+        if(dirty)s+=" | Son kayıt başarısız: "+lastSaveError;
         if(remote!=null)try{remote.send(Message.obtain(null,PlayerService.STOP));}catch(Exception ignored){}
         disconnect();closeStore();passed.clear();bestUrl.clear();bestQuality.clear();currentUrl=null;currentName=null;status=s;stopForeground(true);stopSelf();
     }
