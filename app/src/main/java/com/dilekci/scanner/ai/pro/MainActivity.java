@@ -225,6 +225,10 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
+        if(request==62){
+            if(result==RESULT_OK&&data!=null&&data.getData()!=null)importExtraCatalogFile(data.getData());
+            return;
+        }
         if(request!=61 || result!=RESULT_OK || data==null) return;
         LinkedHashSet<Uri> uris=new LinkedHashSet<>();
         if(data.getData()!=null)uris.add(data.getData());
@@ -881,6 +885,11 @@ public class MainActivity extends Activity {
         new android.app.AlertDialog.Builder(this).setTitle("İzinli ek katalog")
             .setMessage("Yalnızca otomatik erişim ve yayın kullanım izni bulunan JSON kataloglarını ekleyin. Biçim: country, name, website, url, is_nsfw, authorized alanları olan JSON dizisi.")
             .setView(field).setNegativeButton("İptal",null)
+            .setNeutralButton("Dosyadan yükle",(d,w)->{
+                Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                pick.addCategory(Intent.CATEGORY_OPENABLE);pick.setType("*/*");
+                startActivityForResult(pick,62);
+            })
             .setPositiveButton("Ekle",(d,w)->{
                 try{
                     URL u=new URL(field.getText().toString().trim());
@@ -892,6 +901,59 @@ public class MainActivity extends Activity {
                 }catch(Exception e){result.setText("Katalog kaydedilemedi. HTTPS adresini kontrol edin.");}
             }).show();
     }
+    private static final int EXTRA_CATALOG_LIMIT=8*1024*1024;
+    private boolean importingExtraCatalog=false;
+    private File extraCatalogDirectory(){return new File(getFilesDir(),"approved_local_catalogs_v10");}
+
+    private void importExtraCatalogFile(Uri uri){
+        if(importingExtraCatalog){Toast.makeText(this,"Katalog yükleniyor.",Toast.LENGTH_SHORT).show();return;}
+        importingExtraCatalog=true;
+        Toast.makeText(this,"JSON katalog kontrol ediliyor...",Toast.LENGTH_SHORT).show();
+        new Thread(()->{
+            String message;
+            try{
+                byte[] bytes;
+                try(InputStream in=getContentResolver().openInputStream(uri)){
+                    if(in==null)throw new IOException("Dosya açılamadı.");
+                    bytes=bounded(in,EXTRA_CATALOG_LIMIT);
+                }
+                JSONArray rows=new JSONArray(new String(bytes,StandardCharsets.UTF_8).replaceFirst("^\\uFEFF",""));
+                JSONArray accepted=new JSONArray();
+                HashSet<String> seen=new HashSet<>();
+                for(int i=0;i<rows.length();i++){
+                    JSONObject row=rows.optJSONObject(i);
+                    // Missing, non-boolean and adult-content flags are rejected for local files.
+                    if(row==null||!Boolean.FALSE.equals(row.opt("is_nsfw"))||!Boolean.TRUE.equals(row.opt("authorized")))continue;
+                    String url=approvedExtraCatalogUrl(row,"*");
+                    if(url==null||!validStream(url)||!seen.add(url))continue;
+                    accepted.put(new JSONObject().put("country",row.optString("country")).put("name",row.optString("name"))
+                        .put("website",row.optString("website")).put("url",url).put("is_nsfw",false).put("authorized",true));
+                }
+                if(accepted.length()==0)throw new IOException("Uygun izinli kayıt yok.");
+                byte[] clean=accepted.toString().getBytes(StandardCharsets.UTF_8);
+                if(clean.length>EXTRA_CATALOG_LIMIT)throw new IOException("Boyut sınırı.");
+                byte[] digest=java.security.MessageDigest.getInstance("SHA-256").digest(clean);
+                StringBuilder key=new StringBuilder();
+                for(byte b:digest)key.append(String.format(Locale.ROOT,"%02x",b&255));
+                File directory=extraCatalogDirectory();
+                if(!directory.isDirectory()&&!directory.mkdirs()&&!directory.isDirectory())throw new IOException("Katalog klasörü açılamadı.");
+                File destination=new File(directory,key.toString()+".json");
+                if(!destination.isFile()){
+                    android.util.AtomicFile target=new android.util.AtomicFile(destination);
+                    FileOutputStream out=null;
+                    try{out=target.startWrite();out.write(clean);target.finishWrite(out);out=null;}
+                    catch(Exception e){if(out!=null)target.failWrite(out);throw e;}
+                }
+                message="Yerel katalog kaydedildi: "+accepted.length()+" uygun kayıt. Sonraki ülke aramasında kullanılacak.";
+            }catch(Exception e){message="JSON katalog yüklenemedi. Dosya biçimini, izin alanlarını ve 8 MB sınırını kontrol edin.";}
+            final String report=message;
+            runOnUiThread(()->{
+                importingExtraCatalog=false;
+                if(!isFinishing()&&!isDestroyed()){Toast.makeText(this,report,Toast.LENGTH_LONG).show();}
+            });
+        },"DilekciLocalCatalog").start();
+    }
+
     // Independent metadata lookup: never imports streams from Wikidata.
     private String discoverPublisherMetadata(String country){
         HttpsURLConnection c=null;
@@ -935,23 +997,46 @@ public class MainActivity extends Activity {
                 if(c.getResponseCode()!=200)throw new IOException();
                 JSONArray rows;
                 try(InputStream in=c.getInputStream()){rows=new JSONArray(new String(bounded(in,8*1024*1024),StandardCharsets.UTF_8));}
-                for(int i=0;i<rows.length();i++){
-                    JSONObject row=rows.optJSONObject(i);
-                    if(row==null||row.optBoolean("is_nsfw",true)||!row.optBoolean("authorized",false))continue;
-                    String nation=row.optString("country"),name=row.optString("name");
-                    if(!Arrays.asList(Locale.getISOCountries()).contains(nation)||name.trim().isEmpty()||(!"*".equals(country)&&!country.equals(nation)))continue;
-                    try{
-                        URL u=new URL(row.optString("url")),site=new URL(row.optString("website"));
-                        String host=site.getHost().toLowerCase(Locale.ROOT).replaceFirst("^www[.]","");
-                        String h=u.getHost().toLowerCase(Locale.ROOT);
-                        if(!"https".equals(u.getProtocol())||!"https".equals(site.getProtocol())||u.getUserInfo()!=null||host.isEmpty()||!(h.equals(host)||h.endsWith("."+host)))continue;
-                        found.putIfAbsent(u.toExternalForm(),"*".equals(country)?new Locale("",nation).getDisplayCountry(new Locale("tr","TR"))+" | "+name:name);
-                    }catch(Exception ignored){}
-                }
+                addApprovedExtraRows(rows,country,found);
                 ok++;
             }catch(Exception e){failed++;}finally{if(c!=null)c.disconnect();}
         }
         extraCatalogReport=" | Ek katalog: "+ok+"/"+sources.size()+" | Hata: "+failed;
+        File[] local=extraCatalogDirectory().listFiles((dir,name)->name.endsWith(".json"));
+        if(local==null||local.length==0)return;
+        Arrays.sort(local,Comparator.comparing(File::getName));
+        int localOK=0,localFailed=0;
+        for(File file:local){
+            if(isDestroyed()||isFinishing())break;
+            try(FileInputStream in=new android.util.AtomicFile(file).openRead()){
+                JSONArray rows=new JSONArray(new String(bounded(in,EXTRA_CATALOG_LIMIT),StandardCharsets.UTF_8));
+                addApprovedExtraRows(rows,country,found);localOK++;
+            }catch(Exception e){localFailed++;}
+        }
+        extraCatalogReport+=" | Yerel katalog: "+localOK+"/"+local.length+" | Hata: "+localFailed;
+    }
+
+    private String approvedExtraCatalogUrl(JSONObject row,String country){
+        if(row==null||row.optBoolean("is_nsfw",true)||!row.optBoolean("authorized",false))return null;
+        String nation=row.optString("country"),name=row.optString("name");
+        if(!Arrays.asList(Locale.getISOCountries()).contains(nation)||name.trim().isEmpty()||(!"*".equals(country)&&!country.equals(nation)))return null;
+        try{
+            URL u=new URL(row.optString("url")),site=new URL(row.optString("website"));
+            String host=site.getHost().toLowerCase(Locale.ROOT).replaceFirst("^www[.]","");
+            String h=u.getHost().toLowerCase(Locale.ROOT);
+            if(!"https".equals(u.getProtocol())||!"https".equals(site.getProtocol())||u.getUserInfo()!=null||host.isEmpty()||!(h.equals(host)||h.endsWith("."+host)))return null;
+            return u.toExternalForm();
+        }catch(Exception ignored){return null;}
+    }
+
+    private void addApprovedExtraRows(JSONArray rows,String country,LinkedHashMap<String,String> found){
+        for(int i=0;i<rows.length();i++){
+            JSONObject row=rows.optJSONObject(i);
+            String url=approvedExtraCatalogUrl(row,country);
+            if(url==null)continue;
+            String nation=row.optString("country"),name=row.optString("name");
+            found.putIfAbsent(url,"*".equals(country)?new Locale("",nation).getDisplayCountry(new Locale("tr","TR"))+" | "+name:name);
+        }
     }
 
     private void discoverPublicPlaylists(String country,LinkedHashMap<String,String> found){
