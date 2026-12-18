@@ -694,21 +694,49 @@ public class MainActivity extends Activity {
         bg.setColor(Color.rgb(30,41,59)); bg.setCornerRadius(dp(5));
         bg.setStroke(dp(3),focused?Color.YELLOW:Color.TRANSPARENT); view.setBackground(bg);
     }
+    private boolean countryBrowserPreparing=false;
     private void showCountryBrowser(){
         if(!storageOK){Toast.makeText(this,"Klasörler okunamadı.",Toast.LENGTH_LONG).show();return;}
-        Locale tr=new Locale("tr","TR");
-        java.text.Collator collator=java.text.Collator.getInstance(tr);
-        Map<String,LinkedHashMap<String,String>> groups=new TreeMap<>((a,b)->{int c=collator.compare(a,b);return c!=0?c:a.compareTo(b);});
-        Map<String,ArrayList<String>> groupIds=new HashMap<>();
-        Map<String,String> codes=new HashMap<>();
-        for(String code:Locale.getISOCountries())codes.put(new Locale("",code).getDisplayCountry(tr),code);
-        for(Map.Entry<String,LinkedHashMap<String,String>> entry:saved.entrySet()){
-            String label=entry.getKey().replaceFirst(" - [0-9]{2}\\.[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} - [0-9a-fA-F]{8}$", "");
-            if(label.startsWith("Ülke: "))label=label.substring(6);
-            groupIds.computeIfAbsent(label,k->new ArrayList<>()).add(entry.getKey());
-            LinkedHashMap<String,String> group=groups.computeIfAbsent(label,k->new LinkedHashMap<>());
-            for(Map.Entry<String,String> channel:entry.getValue().entrySet())group.putIfAbsent(channel.getKey(),channel.getValue());
-        }
+        if(countryBrowserPreparing)return;
+        // Only copy folder references on the UI thread. Published channel maps are never mutated.
+        final LinkedHashMap<String,LinkedHashMap<String,String>> snapshot=new LinkedHashMap<>(saved);
+        countryBrowserPreparing=true;
+        new Thread(()->{
+            try{
+                Locale tr=new Locale("tr","TR");
+                java.text.Collator collator=java.text.Collator.getInstance(tr);
+                Map<String,LinkedHashMap<String,String>> groups=new TreeMap<>((a,b)->{int c=collator.compare(a,b);return c!=0?c:a.compareTo(b);});
+                Map<String,ArrayList<String>> groupIds=new HashMap<>();
+                Map<String,String> codes=new HashMap<>();
+                for(String code:Locale.getISOCountries())codes.put(new Locale("",code).getDisplayCountry(tr),code);
+                for(Map.Entry<String,LinkedHashMap<String,String>> entry:snapshot.entrySet()){
+                    String label=entry.getKey().replaceFirst(" - [0-9]{2}\\.[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} - [0-9a-fA-F]{8}$", "");
+                    if(label.startsWith("Ülke: "))label=label.substring(6);
+                    ArrayList<String> ids=groupIds.computeIfAbsent(label,k->new ArrayList<>());
+                    ids.add(entry.getKey());
+                    // Reuse single-folder maps; copy only when additional folders share a label.
+                    if(ids.size()==1){groups.put(label,entry.getValue());continue;}
+                    LinkedHashMap<String,String> group=groups.get(label);
+                    if(ids.size()==2){group=new LinkedHashMap<>(group);groups.put(label,group);}
+                    for(Map.Entry<String,String> channel:entry.getValue().entrySet())group.putIfAbsent(channel.getKey(),channel.getValue());
+                }
+                runOnUiThread(()->{
+                    countryBrowserPreparing=false;
+                    if(isDestroyed()||isFinishing()||!visible)return;
+                    if(!storageOK||!saved.keySet().equals(snapshot.keySet())){
+                        Toast.makeText(this,"Listeler değişti. Ülkeler ve Kanallar bölümünü tekrar açın.",Toast.LENGTH_SHORT).show();return;
+                    }
+                    renderCountryBrowser(groups,groupIds,codes);
+                });
+            }catch(Exception e){
+                runOnUiThread(()->{
+                    countryBrowserPreparing=false;
+                    if(!isDestroyed()&&!isFinishing()&&visible)Toast.makeText(this,"Kanal listesi açılamadı.",Toast.LENGTH_LONG).show();
+                });
+            }
+        },"DilekciCountryBrowser").start();
+    }
+    private void renderCountryBrowser(Map<String,LinkedHashMap<String,String>> groups,Map<String,ArrayList<String>> groupIds,Map<String,String> codes){
         if(groups.isEmpty()){new android.app.AlertDialog.Builder(this).setTitle("ÜLKELER VE KANALLAR").setMessage("Kayıtlı kanal yok.").setPositiveButton("Kapat",null).show();return;}
         ArrayList<String> labels=new ArrayList<>(groups.keySet()); ArrayList<String> rows=new ArrayList<>();
         for(String label:labels){String code=codes.get(label),flag="";if(code!=null&&code.length()==2)flag=new String(Character.toChars(0x1F1E6+code.charAt(0)-'A'))+new String(Character.toChars(0x1F1E6+code.charAt(1)-'A'))+" ";rows.add(flag+label+" ("+groups.get(label).size()+")");}
@@ -748,7 +776,7 @@ public class MainActivity extends Activity {
             display.accept(position);
             ArrayList<String> ids=groupIds.get(labels.get(position));
             String[] titles=new String[ids.size()];boolean[] checks=new boolean[ids.size()];
-            for(int i=0;i<ids.size();i++){String folderId=ids.get(i);titles[i]=folderId+" ("+saved.get(folderId).size()+")";checks[i]=selected.contains(folderId);}
+            for(int i=0;i<ids.size();i++){String folderId=ids.get(i);Map<String,String> entries=saved.get(folderId);if(entries==null){Toast.makeText(this,"Liste değişti. Pencereyi kapatıp yeniden açın.",Toast.LENGTH_SHORT).show();return;}titles[i]=folderId+" ("+entries.size()+")";checks[i]=selected.contains(folderId);}
             new android.app.AlertDialog.Builder(this).setTitle(labels.get(position)+" — Liste seçimi")
                 .setMultiChoiceItems(titles,checks,(d,which,checked)->checks[which]=checked)
                 .setNeutralButton("Seçilenleri sil",(d,w)->{Set<String> remove=new LinkedHashSet<>();for(int i=0;i<ids.size();i++)if(checks[i])remove.add(ids.get(i));confirmDelete(remove,()->{if(browser[0]!=null)browser[0].dismiss();showCountryBrowser();});})
