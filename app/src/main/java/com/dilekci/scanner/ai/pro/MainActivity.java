@@ -699,7 +699,13 @@ public class MainActivity extends Activity {
         bg.setStroke(dp(3),focused?Color.YELLOW:Color.TRANSPARENT); view.setBackground(bg);
     }
     private boolean countryBrowserPreparing=false;
-    private void showCountryBrowser(){
+    private boolean sameFolderSnapshot(Map<String,LinkedHashMap<String,String>> snapshot){
+        if(!saved.keySet().equals(snapshot.keySet()))return false;
+        for(Map.Entry<String,LinkedHashMap<String,String>> item:snapshot.entrySet())if(saved.get(item.getKey())!=item.getValue())return false;
+        return true;
+    }
+    private void showCountryBrowser(){showCountryBrowser(null);}
+    private void showCountryBrowser(String preferredLabel){
         if(!storageOK){Toast.makeText(this,"Klasörler okunamadı.",Toast.LENGTH_LONG).show();return;}
         if(countryBrowserPreparing)return;
         // Only copy folder references on the UI thread. Published channel maps are never mutated.
@@ -727,10 +733,10 @@ public class MainActivity extends Activity {
                 runOnUiThread(()->{
                     countryBrowserPreparing=false;
                     if(isDestroyed()||isFinishing()||!visible)return;
-                    if(!storageOK||!saved.keySet().equals(snapshot.keySet())){
+                    if(!storageOK||!sameFolderSnapshot(snapshot)){
                         Toast.makeText(this,"Listeler değişti. Ülkeler ve Kanallar bölümünü tekrar açın.",Toast.LENGTH_SHORT).show();return;
                     }
-                    renderCountryBrowser(groups,groupIds,codes);
+                    renderCountryBrowser(groups,groupIds,codes,snapshot,preferredLabel);
                 });
             }catch(Exception e){
                 runOnUiThread(()->{
@@ -740,7 +746,42 @@ public class MainActivity extends Activity {
             }
         },"DilekciCountryBrowser").start();
     }
-    private void renderCountryBrowser(Map<String,LinkedHashMap<String,String>> groups,Map<String,ArrayList<String>> groupIds,Map<String,String> codes){
+    private void confirmChannelDelete(String label,List<String> folderIds,Set<String> urls,Map<String,LinkedHashMap<String,String>> snapshot,Runnable after){
+        if(ScanService.running||preparingScan){Toast.makeText(this,"Önce taramayı durdurun.",Toast.LENGTH_SHORT).show();return;}
+        if(!storageOK||!sameFolderSnapshot(snapshot)){Toast.makeText(this,"Listeler değişti. Pencereyi yeniden açın.",Toast.LENGTH_LONG).show();return;}
+        if(urls.isEmpty())return;
+        final Set<String> targets=new LinkedHashSet<>(urls);
+        final List<String> ids=new ArrayList<>(folderIds);
+        new android.app.AlertDialog.Builder(this).setTitle(targets.size()==1?"Kanal silinsin mi?":"Seçilen kanallar silinsin mi?")
+            .setMessage(label+" — "+targets.size()+" benzersiz kanal. Yalnızca bu ülke/listenin kayıtlarından silinir. Aynı gruptaki tekrarları da kaldırılır. Klasörler, tarama kuyruğu, raporlar ve dışa aktarılan dosyalar korunur.")
+            .setNegativeButton("İptal",null).setPositiveButton("Sil",(d,w)->{
+                if(ScanService.running||preparingScan||!storageOK||!sameFolderSnapshot(snapshot)){
+                    Toast.makeText(this,"Kayıtlar değişti veya tarama başladı; silme iptal edildi.",Toast.LENGTH_LONG).show();return;
+                }
+                // Copy affected maps only. Never mutate a map already published to a background worker.
+                LinkedHashMap<String,LinkedHashMap<String,String>> original=new LinkedHashMap<>();
+                LinkedHashMap<String,LinkedHashMap<String,String>> changed=new LinkedHashMap<>();
+                for(String id:ids){
+                    LinkedHashMap<String,String> entries=saved.get(id);
+                    if(entries==null)continue;
+                    boolean hit=false;for(String url:targets)if(entries.containsKey(url)){hit=true;break;}
+                    if(!hit)continue;
+                    LinkedHashMap<String,String> copy=new LinkedHashMap<>(entries);
+                    for(String url:targets)copy.remove(url);
+                    original.put(id,entries);changed.put(id,copy);
+                }
+                if(changed.isEmpty()){Toast.makeText(this,"Silinecek kanal bulunamadı.",Toast.LENGTH_SHORT).show();return;}
+                saved.putAll(changed);
+                if(!persist()){
+                    saved.putAll(original);
+                    Toast.makeText(this,"Silme kaydedilemedi; eski kayıtlar korundu.",Toast.LENGTH_LONG).show();return;
+                }
+                renderFolders();
+                Toast.makeText(this,targets.size()+" kanal silindi.",Toast.LENGTH_SHORT).show();
+                if(after!=null)after.run();
+            }).show();
+    }
+    private void renderCountryBrowser(Map<String,LinkedHashMap<String,String>> groups,Map<String,ArrayList<String>> groupIds,Map<String,String> codes,Map<String,LinkedHashMap<String,String>> snapshot,String preferredLabel){
         if(groups.isEmpty()){new android.app.AlertDialog.Builder(this).setTitle("ÜLKELER VE KANALLAR").setMessage("Kayıtlı kanal yok.").setPositiveButton("Kapat",null).show();return;}
         ArrayList<String> labels=new ArrayList<>(groups.keySet()); ArrayList<String> rows=new ArrayList<>();
         for(String label:labels){String code=codes.get(label),flag="";if(code!=null&&code.length()==2)flag=new String(Character.toChars(0x1F1E6+code.charAt(0)-'A'))+new String(Character.toChars(0x1F1E6+code.charAt(1)-'A'))+" ";rows.add(flag+label+" ("+groups.get(label).size()+")");}
@@ -767,15 +808,57 @@ public class MainActivity extends Activity {
         LinearLayout right=new LinearLayout(this);right.setOrientation(LinearLayout.VERTICAL);right.setPadding(dp(8),0,0,0);body.addView(right,new LinearLayout.LayoutParams(0,-1,3));
         TextView heading=addText(right,"KANALLAR",14);
         ListView scroll=new ListView(this);scroll.setFocusable(true);scroll.setFocusableInTouchMode(true);right.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
-        ArrayList<String> names=new ArrayList<>();
+        ArrayList<Map.Entry<String,String>> channelsShown=new ArrayList<>();
+        LinkedHashSet<String> checkedChannels=new LinkedHashSet<>();
+        LinearLayout deleteRow=new LinearLayout(this);deleteRow.setOrientation(LinearLayout.HORIZONTAL);
+        right.addView(deleteRow,new LinearLayout.LayoutParams(-1,dp(40)));
+        Button singleDelete=new Button(this),multiDelete=new Button(this);
+        singleDelete.setText("TEKLİ SİL");multiDelete.setText("ÇOKLU SİL");
+        for(Button button:new Button[]{singleDelete,multiDelete}){
+            button.setTextSize(12);button.setPadding(dp(3),0,dp(3),0);button.setFocusable(true);button.setFocusableInTouchMode(true);
+            deleteRow.addView(button,new LinearLayout.LayoutParams(0,-1,1));
+        }
+        TextView selectionInfo=addText(right,"OK: Kanal seç | 0 kanal seçili",12);
+        Runnable showSelection=()->selectionInfo.setText("OK: Kanal seç | "+checkedChannels.size()+" kanal seçili");
         BaseAdapter channelAdapter=new BaseAdapter(){
-            public int getCount(){return names.size();}public Object getItem(int p){return names.get(p);}public long getItemId(int p){return p;}
-            public android.view.View getView(int p,android.view.View old,android.view.ViewGroup parent){TextView row=old instanceof TextView?(TextView)old:new TextView(MainActivity.this);row.setTextColor(Color.WHITE);row.setTextSize(14);row.setPadding(dp(10),dp(8),dp(10),dp(8));row.setText((p+1)+". "+names.get(p));return row;}
+            public int getCount(){return channelsShown.size();}
+            public Object getItem(int p){return channelsShown.get(p).getValue();}
+            public long getItemId(int p){return p;}
+            public android.view.View getView(int p,android.view.View old,android.view.ViewGroup parent){
+                CheckedTextView row=old instanceof CheckedTextView?(CheckedTextView)old:(CheckedTextView)getLayoutInflater().inflate(android.R.layout.simple_list_item_multiple_choice,parent,false);
+                Map.Entry<String,String> channel=channelsShown.get(p);
+                row.setTextColor(Color.WHITE);row.setTextSize(14);row.setPadding(dp(10),dp(8),dp(10),dp(8));
+                row.setText((p+1)+". "+channel.getValue());row.setChecked(checkedChannels.contains(channel.getKey()));
+                return row;
+            }
         };scroll.setAdapter(channelAdapter);
-        final int[] current={0};
-        java.util.function.IntConsumer display=index->{if(index<0||index>=labels.size())return;if(current[0]==index&&!names.isEmpty())return;current[0]=index;String label=labels.get(index);Map<String,String> channels=groups.get(label);heading.setText(label+" — "+channels.size()+" kayıt");names.clear();names.addAll(channels.values());channelAdapter.notifyDataSetChanged();scroll.setSelection(0);list.setItemChecked(index,true);};
+        final int[] current={-1};
+        java.util.function.IntConsumer display=index->{
+            if(index<0||index>=labels.size()||current[0]==index)return;
+            current[0]=index;String label=labels.get(index);Map<String,String> channels=groups.get(label);
+            heading.setText(label+" — "+channels.size()+" kayıt");checkedChannels.clear();
+            channelsShown.clear();channelsShown.addAll(channels.entrySet());showSelection.run();
+            channelAdapter.notifyDataSetChanged();scroll.setSelection(0);list.setItemChecked(index,true);
+        };
+        scroll.setOnItemClickListener((parent,view,position,id)->{
+            if(position<0||position>=channelsShown.size())return;
+            String url=channelsShown.get(position).getKey();
+            if(!checkedChannels.add(url))checkedChannels.remove(url);
+            if(view instanceof CheckedTextView)((CheckedTextView)view).setChecked(checkedChannels.contains(url));
+            showSelection.run();
+        });
         list.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){public void onItemSelected(android.widget.AdapterView<?> parent,android.view.View view,int position,long id){display.accept(position);}public void onNothingSelected(android.widget.AdapterView<?> parent){}});
         final android.app.AlertDialog[] browser={null};
+        java.util.function.IntConsumer requestChannelDelete=minimum->{
+            if(current[0]<0||current[0]>=labels.size())return;
+            if(minimum==1&&checkedChannels.size()!=1){Toast.makeText(this,"Tekli silme için bir kanal seçin.",Toast.LENGTH_SHORT).show();return;}
+            if(minimum==2&&checkedChannels.size()<2){Toast.makeText(this,"Çoklu silme için en az iki kanal seçin.",Toast.LENGTH_SHORT).show();return;}
+            String label=labels.get(current[0]);
+            confirmChannelDelete(label,groupIds.get(label),checkedChannels,snapshot,()->{
+                if(browser[0]!=null)browser[0].dismiss();showCountryBrowser(label);
+            });
+        };
+        singleDelete.setOnClickListener(v->requestChannelDelete.accept(1));multiDelete.setOnClickListener(v->requestChannelDelete.accept(2));
         list.setOnItemClickListener((parent,view,position,id)->{
             display.accept(position);
             ArrayList<String> ids=groupIds.get(labels.get(position));
@@ -791,11 +874,14 @@ public class MainActivity extends Activity {
         android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this).setTitle("ÜLKELER VE KANALLAR").setView(body).setPositiveButton("Kapat",null).create();browser[0]=dialog;dialog.show();
         if(dialog.getWindow()!=null)dialog.getWindow().setLayout((int)(getResources().getDisplayMetrics().widthPixels*.88f),(int)(getResources().getDisplayMetrics().heightPixels*.82f));
         Button close=dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE);close.setFocusable(true);close.setFocusableInTouchMode(true);close.setTextColor(Color.WHITE);
-        for(android.view.View view:new android.view.View[]{list,scroll,close}){browserFocus(view,false);view.setOnFocusChangeListener((v,focused)->browserFocus(v,focused));}
+        for(android.view.View view:new android.view.View[]{list,scroll,singleDelete,multiDelete,close}){browserFocus(view,false);if(view instanceof Button)((Button)view).setTextColor(Color.WHITE);view.setOnFocusChangeListener((v,focused)->browserFocus(v,focused));}
         list.setOnKeyListener((v,key,event)->{if(event.getAction()==android.view.KeyEvent.ACTION_DOWN&&key==android.view.KeyEvent.KEYCODE_DPAD_RIGHT){scroll.requestFocus();return true;}return false;});
-        scroll.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:list.requestFocus();list.setSelection(current[0]);return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:close.requestFocus();return true;default:return false;}});
-        close.setOnKeyListener((v,key,event)->{if(event.getAction()==android.view.KeyEvent.ACTION_DOWN&&key==android.view.KeyEvent.KEYCODE_DPAD_LEFT){scroll.requestFocus();return true;}return false;});
-        display.accept(0);list.requestFocus();list.setSelection(0);
+        scroll.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:list.requestFocus();list.setSelection(current[0]);return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:singleDelete.requestFocus();return true;default:return false;}});
+        singleDelete.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:case android.view.KeyEvent.KEYCODE_DPAD_UP:scroll.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:multiDelete.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:close.requestFocus();return true;default:return false;}});
+        multiDelete.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:singleDelete.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_UP:scroll.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:case android.view.KeyEvent.KEYCODE_DPAD_DOWN:close.requestFocus();return true;default:return false;}});
+        close.setOnKeyListener((v,key,event)->{if(event.getAction()==android.view.KeyEvent.ACTION_DOWN&&key==android.view.KeyEvent.KEYCODE_DPAD_LEFT){multiDelete.requestFocus();return true;}return false;});
+        int initial=preferredLabel==null?0:labels.indexOf(preferredLabel);if(initial<0)initial=0;
+        display.accept(initial);list.requestFocus();list.setSelection(initial);
     }
     // Scan reports contain aggregate counts only, never channel URLs or account credentials.
     private File scanReportDirectory(){return new File(getFilesDir(),"scan_reports_v10");}
