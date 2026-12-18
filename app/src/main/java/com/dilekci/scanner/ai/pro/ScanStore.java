@@ -11,6 +11,8 @@ import android.database.sqlite.SQLiteStatement;
 public final class ScanStore extends SQLiteOpenHelper {
     public ScanStore(Context context) {
         super(context.getApplicationContext(), "scan_progress_v7.db", null, 2);
+        // Keep the same database and schema; WAL lets readers coexist with the scan writer.
+        setWriteAheadLoggingEnabled(true);
     }
     @Override public void onCreate(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE job (id INTEGER PRIMARY KEY, total INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0, exported INTEGER NOT NULL DEFAULT 0)");
@@ -32,14 +34,14 @@ public final class ScanStore extends SQLiteOpenHelper {
     /** Call only after explicit approval to replace an unfinished job. */
     public int replaceQueue(java.io.File source) throws java.io.IOException {
         SQLiteDatabase db = getWritableDatabase();
-        db.beginTransaction();
+        db.beginTransactionNonExclusive();
         try {
             db.delete("queue", null, null);
             db.delete("job", null, null);
             int count = 0;
             String name = "Kanal";
             try (SQLiteStatement insert = db.compileStatement("INSERT OR IGNORE INTO queue(url,name) VALUES (?,?)");
-                 java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.InputStreamReader(new java.io.FileInputStream(source), java.nio.charset.StandardCharsets.UTF_8))) {
+                 java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.InputStreamReader(new java.io.FileInputStream(source), java.nio.charset.StandardCharsets.UTF_8), 32768)) {
                 String line;
                 while ((line = reader.readLine()) != null) {
                     line = line.replace("\uFEFF", "").trim();
@@ -69,7 +71,7 @@ public final class ScanStore extends SQLiteOpenHelper {
     public void complete(long id, String result, int width, int height) {
         if (result == null || result.startsWith("SYSTEM")) throw new IllegalArgumentException("Invalid channel result");
         SQLiteDatabase db = getWritableDatabase();
-        db.beginTransaction();
+        db.beginTransactionNonExclusive();
         try {
             ContentValues v = new ContentValues(); v.put("result", result); v.put("width", width); v.put("height", height);
             if (db.update("queue", v, "id=? AND result IS NULL", new String[]{Long.toString(id)}) != 1) throw new IllegalStateException("Channel already completed or missing");
