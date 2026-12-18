@@ -101,6 +101,7 @@ public class ScanService extends Service {
     private String counters(){return " | Başarılı: "+passed.size()+" | Hata: "+failed+" | Tekrarlanan: "+duplicates+" | Düşük kalite: "+lowQuality+" | Takılan: "+stalled+" | Zaman aşımı: "+timedOut+" | Sistem hatası: "+systemDeferred+" | Kayıt hatası: "+saveErrors+" | Kurtarma: "+recoveries+(lastDetail.isEmpty()?"":" | Oynatıcı: "+lastDetail)+(lastSaveError.isEmpty()?"":" | Kayıt: "+lastSaveError);}
     private Uri exportUri;
     private String exportName;
+    private boolean exportPublished, exportRecreated;
     public static void setPreview(Surface s){
         surface=s;ScanService service=instance;
         if(service!=null&&service.handler!=null)service.handler.post(service::sendPreview);
@@ -131,7 +132,7 @@ public class ScanService extends Service {
     private void begin(){
         if(destroyed||!running)return;
         token++;disconnect();inFlight=false;recoveries=connectionFailures=consecutiveErrors=0;checkingRecovery=false;lastDetail=lastSaveError="";
-        closeStore();passed.clear();bestUrl.clear();bestQuality.clear();retryCount=dirtyCount=systemRetries=0;currentUrl=currentName=null;dirty=false;lastSavedAt=SystemClock.elapsedRealtime();nextExportAttemptAt=0;exportFailureStreak=0;index=0;duplicates=systemDeferred=0;failed=lowQuality=stalled=timedOut=saveErrors=0;exportUri=null;exportName="DILEKCI_BASARILI_"+System.currentTimeMillis()+".m3u";
+        closeStore();passed.clear();bestUrl.clear();bestQuality.clear();retryCount=dirtyCount=systemRetries=0;currentUrl=currentName=null;dirty=false;lastSavedAt=SystemClock.elapsedRealtime();nextExportAttemptAt=0;exportFailureStreak=0;index=0;duplicates=systemDeferred=0;failed=lowQuality=stalled=timedOut=saveErrors=0;exportUri=null;exportPublished=false;exportRecreated=false;exportName="DILEKCI_BASARILI_"+System.currentTimeMillis()+".m3u";
         try {
             store=new ScanStore(this);
             if(!store.hasPending()) store.replaceQueue(new File(getFilesDir(),"scan_queue.m3u"));
@@ -208,7 +209,11 @@ public class ScanService extends Service {
     private void completeJob(){
         dirty=true;
         flushResults(true);
-        if(!dirty){try{store.markExported();}catch(Exception e){end("SQLite dışa aktarma işareti kaydedilemedi."+counters(),false);return;}}
+        if(dirty){
+            end("Tarama tamamlandı: "+index+"/"+total+" | M3U kaydı bekliyor."+counters(),false);
+            return;
+        }
+        try{store.markExported();}catch(Exception e){end("SQLite dışa aktarma işareti kaydedilemedi."+counters(),false);return;}
         end("Bitti: "+index+"/"+total+counters(),false);
     }
     private void flushResults(boolean force){
@@ -225,8 +230,46 @@ public class ScanService extends Service {
         }
     }
     private void save()throws IOException{
-        if(Build.VERSION.SDK_INT>=29){if(exportUri==null){ContentValues v=new ContentValues();v.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,exportName);v.put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"audio/x-mpegurl");v.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,Environment.DIRECTORY_DOWNLOADS);exportUri=getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,v);}if(exportUri==null)throw new IOException();try(OutputStream o=getContentResolver().openOutputStream(exportUri,"wt")){if(o==null)throw new IOException();writePassed(o);}}
-        else try(FileOutputStream o=openFileOutput(exportName,MODE_PRIVATE)){writePassed(o);}
+        if(Build.VERSION.SDK_INT>=29){
+            try{saveToDownloads();}
+            catch(FileNotFoundException e){
+                // If a previously visible export vanished, recover once without deleting any files.
+                if(!exportPublished||exportRecreated)throw e;
+                exportRecreated=true;exportPublished=false;exportUri=null;
+                exportName="DILEKCI_BASARILI_KURTARMA_"+System.currentTimeMillis()+".m3u";
+                saveToDownloads();
+            }
+        }else{
+            // Keep legacy private export atomic; write failure must not replace the prior copy.
+            android.util.AtomicFile target=new android.util.AtomicFile(new File(getFilesDir(),exportName));
+            FileOutputStream out=null;
+            try{out=target.startWrite();writePassed(out);target.finishWrite(out);out=null;}
+            catch(IOException|RuntimeException e){if(out!=null)target.failWrite(out);throw e;}
+        }
+    }
+    private void saveToDownloads()throws IOException{
+        ContentResolver resolver=getContentResolver();
+        if(exportUri==null){
+            ContentValues values=new ContentValues();
+            values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,exportName);
+            values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"audio/x-mpegurl");
+            values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,Environment.DIRECTORY_DOWNLOADS);
+            values.put(android.provider.MediaStore.MediaColumns.IS_PENDING,1);
+            Uri collection=android.provider.MediaStore.Downloads.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY);
+            exportUri=resolver.insert(collection,values);
+            if(exportUri==null)throw new IOException("MediaStore insert failed");
+        }
+        OutputStream opened;
+        try{opened=resolver.openOutputStream(exportUri,"wt");}
+        catch(FileNotFoundException first){opened=resolver.openOutputStream(exportUri,"rwt");}
+        if(opened==null)throw new IOException("MediaStore stream unavailable");
+        try(OutputStream out=opened){writePassed(out);}
+        if(!exportPublished){
+            ContentValues ready=new ContentValues();
+            ready.put(android.provider.MediaStore.MediaColumns.IS_PENDING,0);
+            if(resolver.update(exportUri,ready,null,null)!=1)throw new IOException("MediaStore publish failed");
+            exportPublished=true;
+        }
     }
     private void writePassed(OutputStream stream)throws IOException{
         BufferedWriter writer=new BufferedWriter(new OutputStreamWriter(stream,StandardCharsets.UTF_8),32768);
