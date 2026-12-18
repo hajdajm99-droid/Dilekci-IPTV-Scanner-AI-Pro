@@ -1007,21 +1007,83 @@ public class MainActivity extends Activity {
         if(!isSavedScanReport(file))throw new IOException("Rapor bulunamadı");
         try(InputStream in=new FileInputStream(file)){return new String(bounded(in,16384),StandardCharsets.UTF_8);}
     }
+    private File[] listSavedScanReports(){
+        File[] files=scanReportDirectory().listFiles((dir,name)->name.startsWith("rapor_")&&name.endsWith(".txt"));
+        if(files==null)return new File[0];
+        Arrays.sort(files,Comparator.comparingLong(File::lastModified).reversed().thenComparing(File::getName));
+        return files;
+    }
+    private String[] scanReportNames(File[] files){
+        String[] names=new String[files.length];
+        java.text.SimpleDateFormat date=new java.text.SimpleDateFormat("dd.MM.yyyy HH:mm:ss",Locale.ROOT);
+        for(int i=0;i<files.length;i++)names[i]=date.format(new Date(files[i].lastModified()))+" — Rapor "+(i+1);
+        return names;
+    }
+    private boolean focusReportRow(Button[] row,int preferred){
+        int start=Math.max(0,Math.min(preferred,row.length-1));
+        for(int offset=0;offset<row.length;offset++){
+            int left=start-offset,right=start+offset;
+            if(left>=0&&row[left].isEnabled()&&row[left].requestFocus())return true;
+            if(right<row.length&&right!=left&&row[right].isEnabled()&&row[right].requestFocus())return true;
+        }
+        return false;
+    }
+    private void showReportDeletePicker(boolean multiple,File current,java.util.function.Consumer<List<File>> after){
+        File[] files=listSavedScanReports();
+        if(files.length==0){Toast.makeText(this,"Kayıtlı rapor yok. Önce KAYDET düğmesini kullanın.",Toast.LENGTH_LONG).show();return;}
+        if(multiple&&files.length<2){Toast.makeText(this,"Çoklu silme için en az iki kayıtlı rapor gerekir.",Toast.LENGTH_SHORT).show();return;}
+        String[] names=scanReportNames(files);
+        boolean[] checked=new boolean[files.length];
+        int initial=-1;
+        if(!multiple&&current!=null)for(int i=0;i<files.length;i++)if(files[i].equals(current)){initial=i;checked[i]=true;break;}
+        android.app.AlertDialog.Builder builder=new android.app.AlertDialog.Builder(this).setTitle(multiple?"SİLİNECEK RAPORLARI SEÇ":"SİLİNECEK RAPORU SEÇ");
+        if(multiple)builder.setMultiChoiceItems(names,checked,(d,which,value)->checked[which]=value);
+        else builder.setSingleChoiceItems(names,initial,(d,which)->{Arrays.fill(checked,false);checked[which]=true;});
+        android.app.AlertDialog picker=builder.setNegativeButton("İptal",null).setPositiveButton("Devam",null).create();
+        picker.show();
+        ListView list=picker.getListView();
+        Button proceed=picker.getButton(android.app.AlertDialog.BUTTON_POSITIVE),cancel=picker.getButton(android.app.AlertDialog.BUTTON_NEGATIVE);
+        for(Button button:new Button[]{proceed,cancel}){
+            button.setFocusable(true);button.setFocusableInTouchMode(true);button.setTextColor(Color.WHITE);browserFocus(button,false);
+            button.setOnFocusChangeListener((v,focused)->browserFocus(v,focused));
+            button.setOnKeyListener((v,key,event)->{
+                if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;
+                if(key==android.view.KeyEvent.KEYCODE_DPAD_UP){list.requestFocus();return true;}
+                if(key==android.view.KeyEvent.KEYCODE_DPAD_LEFT||key==android.view.KeyEvent.KEYCODE_DPAD_RIGHT){(button==proceed?cancel:proceed).requestFocus();return true;}
+                return false;
+            });
+        }
+        list.setFocusable(true);list.setFocusableInTouchMode(true);
+        list.setOnKeyListener((v,key,event)->{
+            if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;
+            if(key==android.view.KeyEvent.KEYCODE_DPAD_RIGHT||(key==android.view.KeyEvent.KEYCODE_DPAD_DOWN&&list.getSelectedItemPosition()==files.length-1)){proceed.requestFocus();return true;}
+            return false;
+        });
+        proceed.setOnClickListener(v->{
+            ArrayList<File> targets=new ArrayList<>();
+            for(int i=0;i<files.length;i++)if(checked[i])targets.add(files[i]);
+            if((!multiple&&targets.size()!=1)||(multiple&&targets.size()<2)){
+                Toast.makeText(this,multiple?"En az iki rapor seçin.":"Bir rapor seçin.",Toast.LENGTH_SHORT).show();return;
+            }
+            picker.dismiss();after.accept(targets);
+        });
+        list.requestFocus();list.setSelection(Math.max(0,initial));
+    }
     private void showScanReport(){
         LinearLayout body=new LinearLayout(this);body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(dp(8),dp(8),dp(8),dp(8));body.setBackgroundColor(Color.rgb(15,23,42));
         TextView header=addText(body,"Güncel SQLite sonuçları",14);
-        ScrollView scroll=new ScrollView(this);scroll.setFocusable(true);scroll.setFillViewport(true);scroll.setMinimumHeight(dp(120));
+        ScrollView scroll=new ScrollView(this);scroll.setFocusable(true);scroll.setFocusableInTouchMode(true);scroll.setFillViewport(true);scroll.setMinimumHeight(dp(120));
         TextView table=new TextView(this);table.setTextColor(Color.WHITE);table.setTextSize(15);table.setPadding(dp(10),dp(8),dp(10),dp(8));
         scroll.addView(table,new ScrollView.LayoutParams(-1,-2));body.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
         LinearLayout row1=new LinearLayout(this),row2=new LinearLayout(this);
         body.addView(row1,new LinearLayout.LayoutParams(-1,dp(44)));body.addView(row2,new LinearLayout.LayoutParams(-1,dp(44)));
-        Button refresh=new Button(this),save=new Button(this),history=new Button(this),remove=new Button(this),send=new Button(this),research=new Button(this);
-        Button[] buttons={refresh,save,history,remove,send,research};
-        String[] labels={"GÜNCELLE","KAYDET","KAYITLAR","SİL","GÖNDER","ARAŞTIRMA"};
+        Button refresh=new Button(this),save=new Button(this),history=new Button(this),removeOne=new Button(this),removeMany=new Button(this),send=new Button(this),research=new Button(this);
+        Button[] buttons={refresh,save,history,removeOne,removeMany,send,research};
+        String[] labels={"GÜNCELLE","KAYDET","KAYITLAR","TEKLİ SİL","ÇOKLU SİL","GÖNDER","ARAŞTIRMA"};
         for(int i=0;i<buttons.length;i++){
             Button button=buttons[i];button.setText(labels[i]);button.setTextSize(12);button.setMaxLines(2);
-            button.setPadding(dp(3),0,dp(3),0);button.setFocusable(true);
+            button.setPadding(dp(3),0,dp(3),0);button.setFocusable(true);button.setFocusableInTouchMode(true);
             (i<3?row1:row2).addView(button,new LinearLayout.LayoutParams(0,-1,1));
         }
         android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this).setTitle("TARAMA SONUÇ ÇİZELGESİ").setView(body).setPositiveButton("Kapat",null).create();
@@ -1029,7 +1091,7 @@ public class MainActivity extends Activity {
         Runnable updateButtons=()->{
             refresh.setEnabled(!busy[0]);history.setEnabled(!busy[0]);research.setEnabled(!busy[0]);
             save.setEnabled(!busy[0]&&shown[0]!=null&&chosen[0]==null);
-            remove.setEnabled(!busy[0]&&chosen[0]!=null);send.setEnabled(!busy[0]&&shown[0]!=null);
+            removeOne.setEnabled(!busy[0]);removeMany.setEnabled(!busy[0]);send.setEnabled(!busy[0]&&shown[0]!=null);
         };
         java.util.function.Consumer<File> load=file->{
             if(busy[0])return;
@@ -1064,25 +1126,44 @@ public class MainActivity extends Activity {
         });
         history.setOnClickListener(v->{
             if(busy[0])return;
-            File[] files=scanReportDirectory().listFiles((dir,name)->name.startsWith("rapor_")&&name.endsWith(".txt"));
-            if(files==null||files.length==0){Toast.makeText(this,"Kayıtlı rapor yok.",Toast.LENGTH_SHORT).show();return;}
-            Arrays.sort(files,Comparator.comparingLong(File::lastModified).reversed().thenComparing(File::getName));
-            String[] names=new String[files.length];
-            java.text.SimpleDateFormat date=new java.text.SimpleDateFormat("dd.MM.yyyy HH:mm:ss",Locale.ROOT);
-            for(int i=0;i<files.length;i++)names[i]=date.format(new Date(files[i].lastModified()))+" — Rapor "+(i+1);
-            new android.app.AlertDialog.Builder(this).setTitle("KAYITLI TARAMA RAPORLARI").setItems(names,(d,which)->load.accept(files[which])).setNegativeButton("İptal",null).show();
+            File[] files=listSavedScanReports();
+            if(files.length==0){Toast.makeText(this,"Kayıtlı rapor yok.",Toast.LENGTH_SHORT).show();return;}
+            new android.app.AlertDialog.Builder(this).setTitle("KAYITLI TARAMA RAPORLARI").setItems(scanReportNames(files),(d,which)->load.accept(files[which])).setNegativeButton("İptal",null).show();
         });
-        remove.setOnClickListener(v->{
-            final File file=chosen[0];if(busy[0]||file==null)return;
-            new android.app.AlertDialog.Builder(this).setTitle("Rapor silinsin mi?")
-                .setMessage("Yalnızca seçili rapor silinir. Kanal listeleri ve SQLite tarama kayıtları korunur.")
+        java.util.function.Consumer<List<File>> deleteReports=files->{
+            if(busy[0]||files.isEmpty()||!dialog.isShowing())return;
+            final List<File> targets=new ArrayList<>(files);
+            final File displayed=chosen[0];
+            android.app.AlertDialog confirm=new android.app.AlertDialog.Builder(this)
+                .setTitle(targets.size()==1?"Rapor silinsin mi?":"Seçilen raporlar silinsin mi?")
+                .setMessage(targets.size()+" kayıtlı rapor silinecek. Kanal listeleri, güncel SQLite sonuçları ve yarım kalan tarama korunur.")
                 .setNegativeButton("İptal",null).setPositiveButton("Sil",(d,w)->{
-                    if(busy[0]||!file.equals(chosen[0]))return;
-                    boolean deleted=false;try{if(isSavedScanReport(file))deleted=file.delete();}catch(Exception ignored){}
-                    if(deleted){Toast.makeText(this,"Rapor silindi.",Toast.LENGTH_SHORT).show();load.accept(null);}
-                    else Toast.makeText(this,"Rapor silinemedi.",Toast.LENGTH_SHORT).show();
-                }).show();
-        });
+                    if(busy[0]||!dialog.isShowing())return;
+                    busy[0]=true;updateButtons.run();
+                    new Thread(()->{
+                        int removed=0;boolean displayedDeleted=false;
+                        for(File file:targets){
+                            try{
+                                if(isSavedScanReport(file)&&file.delete()){
+                                    removed++;if(file.equals(displayed))displayedDeleted=true;
+                                }
+                            }catch(Exception ignored){}
+                        }
+                        final int count=removed;final boolean reload=displayedDeleted;
+                        runOnUiThread(()->{
+                            if(isDestroyed()||isFinishing()||!dialog.isShowing())return;
+                            busy[0]=false;
+                            Toast.makeText(this,count+" rapor silindi | "+(targets.size()-count)+" silinemedi.",Toast.LENGTH_LONG).show();
+                            if(reload)load.accept(null);else updateButtons.run();
+                        });
+                    },"DilekciReportDelete").start();
+                }).create();
+            confirm.show();
+            Button cancel=confirm.getButton(android.app.AlertDialog.BUTTON_NEGATIVE);
+            cancel.setFocusable(true);cancel.setFocusableInTouchMode(true);cancel.requestFocus();
+        };
+        removeOne.setOnClickListener(v->{if(!busy[0])showReportDeletePicker(false,chosen[0],deleteReports);});
+        removeMany.setOnClickListener(v->{if(!busy[0])showReportDeletePicker(true,null,deleteReports);});
         send.setOnClickListener(v->{
             if(busy[0]||shown[0]==null)return;
             Intent share=new Intent(Intent.ACTION_SEND);share.setType("text/plain");
@@ -1093,8 +1174,42 @@ public class MainActivity extends Activity {
         dialog.show();
         if(dialog.getWindow()!=null)dialog.getWindow().setLayout((int)(getResources().getDisplayMetrics().widthPixels*.92f),(int)(getResources().getDisplayMetrics().heightPixels*.88f));
         Button close=dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE);
-        for(Button button:buttons)button.setOnFocusChangeListener((v,focused)->{browserFocus(v,focused);button.setTextColor(Color.WHITE);});
-        close.setOnFocusChangeListener((v,focused)->{browserFocus(v,focused);close.setTextColor(Color.WHITE);});
+        close.setFocusable(true);close.setFocusableInTouchMode(true);
+        for(Button button:buttons){
+            browserFocus(button,false);button.setTextColor(Color.WHITE);
+            button.setOnFocusChangeListener((v,focused)->browserFocus(v,focused));
+        }
+        browserFocus(close,false);close.setTextColor(Color.WHITE);
+        close.setOnFocusChangeListener((v,focused)->browserFocus(v,focused));
+        Button[][] focusRows={{refresh,save,history},{removeOne,removeMany,send,research},{close}};
+        for(int row=0;row<focusRows.length;row++)for(int col=0;col<focusRows[row].length;col++){
+            final int rr=row,cc=col;
+            focusRows[row][col].setOnKeyListener((v,key,event)->{
+                if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;
+                switch(key){
+                    case android.view.KeyEvent.KEYCODE_DPAD_LEFT:
+                    case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:{
+                        int step=key==android.view.KeyEvent.KEYCODE_DPAD_LEFT?-1:1;
+                        for(int i=cc+step;i>=0&&i<focusRows[rr].length;i+=step)if(focusRows[rr][i].isEnabled()){focusRows[rr][i].requestFocus();return true;}
+                        if(rr==2&&step<0){focusReportRow(focusRows[1],focusRows[1].length-1);return true;}
+                        return true;
+                    }
+                    case android.view.KeyEvent.KEYCODE_DPAD_UP:
+                        if(rr==0)scroll.requestFocus();else if(!focusReportRow(focusRows[rr-1],cc))scroll.requestFocus();
+                        return true;
+                    case android.view.KeyEvent.KEYCODE_DPAD_DOWN:
+                        if(rr<2&&!focusReportRow(focusRows[rr+1],cc))close.requestFocus();return true;
+                    default:return false;
+                }
+            });
+        }
+        scroll.setOnKeyListener((v,key,event)->{
+            if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;
+            if(key==android.view.KeyEvent.KEYCODE_DPAD_RIGHT||(key==android.view.KeyEvent.KEYCODE_DPAD_DOWN&&!scroll.canScrollVertically(1))){
+                if(!focusReportRow(focusRows[0],0))close.requestFocus();return true;
+            }
+            return false;
+        });
         updateButtons.run();load.accept(null);
         scroll.requestFocus();
     }
