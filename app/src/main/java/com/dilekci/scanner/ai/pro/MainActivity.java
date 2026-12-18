@@ -781,6 +781,32 @@ public class MainActivity extends Activity {
                 if(after!=null)after.run();
             }).show();
     }
+    private void confirmCountryGroupDelete(Set<String> labels,Map<String,ArrayList<String>> groupIds,Map<String,LinkedHashMap<String,String>> snapshot,Runnable after){
+        if(ScanService.running||preparingScan){Toast.makeText(this,"Önce taramayı durdurun.",Toast.LENGTH_SHORT).show();return;}
+        if(!storageOK||!sameFolderSnapshot(snapshot)){Toast.makeText(this,"Listeler değişti. Pencereyi yeniden açın.",Toast.LENGTH_LONG).show();return;}
+        final Set<String> countries=new LinkedHashSet<>(labels);
+        final Set<String> ids=new LinkedHashSet<>();
+        for(String label:countries){List<String> group=groupIds.get(label);if(group!=null)ids.addAll(group);}
+        if(ids.isEmpty())return;
+        long channelCount=0;for(String id:ids){Map<String,String> folder=snapshot.get(id);if(folder!=null)channelCount+=folder.size();}
+        String names=countries.size()==1?countries.iterator().next():countries.size()+" ülke/liste grubu";
+        new android.app.AlertDialog.Builder(this).setTitle(countries.size()==1?"Ülke/listesi silinsin mi?":"Seçilen ülkeler/listeler silinsin mi?")
+            .setMessage(names+" — "+ids.size()+" klasör ve "+channelCount+" kanal kaydı (tekrarlar dahil) silinecek. Diğer ülkeler, tarama kuyruğu, raporlar ve dışa aktarılan M3U dosyaları korunur.")
+            .setNegativeButton("İptal",null).setPositiveButton("Sil",(d,w)->{
+                if(ScanService.running||preparingScan||!storageOK||!sameFolderSnapshot(snapshot)){
+                    Toast.makeText(this,"Kayıtlar değişti veya tarama başladı; silme iptal edildi.",Toast.LENGTH_LONG).show();return;
+                }
+                LinkedHashMap<String,LinkedHashMap<String,String>> backup=new LinkedHashMap<>(saved);
+                for(String id:ids)saved.remove(id);
+                if(!persist()){
+                    saved.clear();saved.putAll(backup);
+                    Toast.makeText(this,"Silme kaydedilemedi; eski kayıtlar korundu.",Toast.LENGTH_LONG).show();return;
+                }
+                selected.removeAll(ids);renderFolders();
+                Toast.makeText(this,countries.size()+" ülke/liste grubu silindi.",Toast.LENGTH_SHORT).show();
+                if(after!=null)after.run();
+            }).show();
+    }
     private void renderCountryBrowser(Map<String,LinkedHashMap<String,String>> groups,Map<String,ArrayList<String>> groupIds,Map<String,String> codes,Map<String,LinkedHashMap<String,String>> snapshot,String preferredLabel){
         if(groups.isEmpty()){new android.app.AlertDialog.Builder(this).setTitle("ÜLKELER VE KANALLAR").setMessage("Kayıtlı kanal yok.").setPositiveButton("Kapat",null).show();return;}
         ArrayList<String> labels=new ArrayList<>(groups.keySet()); ArrayList<String> rows=new ArrayList<>();
@@ -789,9 +815,17 @@ public class MainActivity extends Activity {
         LinearLayout left=new LinearLayout(this);left.setOrientation(LinearLayout.VERTICAL);body.addView(left,new LinearLayout.LayoutParams(0,-1,2));
         addText(left,"ÜLKELER / LİSTELER",14);
         ListView list=new ListView(this);list.setChoiceMode(ListView.CHOICE_MODE_SINGLE);list.setFocusable(true);list.setFocusableInTouchMode(true);
+        final boolean[] countryDeleteMode={false};
+        LinkedHashSet<String> checkedCountries=new LinkedHashSet<>();
         ArrayAdapter<String> adapter=new ArrayAdapter<String>(this,android.R.layout.simple_list_item_1,rows){
+            @Override public int getViewTypeCount(){return 2;}
+            @Override public int getItemViewType(int position){return countryDeleteMode[0]?1:0;}
             @Override public android.view.View getView(int position,android.view.View convertView,android.view.ViewGroup parent){
-                TextView row=(TextView)super.getView(position,convertView,parent);
+                TextView row;
+                if(countryDeleteMode[0]){
+                    CheckedTextView check=convertView instanceof CheckedTextView?(CheckedTextView)convertView:(CheckedTextView)getLayoutInflater().inflate(android.R.layout.simple_list_item_multiple_choice,parent,false);
+                    check.setChecked(checkedCountries.contains(labels.get(position)));row=check;
+                }else row=(TextView)super.getView(position,convertView instanceof CheckedTextView?null:convertView,parent);
                 ArrayList<String> ids=groupIds.get(labels.get(position)); int count=0;
                 for(String id:ids)if(selected.contains(id))count++;
                 row.setText(rows.get(position)+"  ["+count+"/"+ids.size()+" seçili]");
@@ -804,7 +838,24 @@ public class MainActivity extends Activity {
         android.graphics.drawable.GradientDrawable selector=new android.graphics.drawable.GradientDrawable();
         selector.setColor(Color.TRANSPARENT);selector.setStroke(dp(3),Color.YELLOW);selector.setCornerRadius(dp(4));
         list.setSelector(selector);list.setDrawSelectorOnTop(true);
-        addText(left,"OK: Liste seçimi | →: Kanallar",12);
+        Button countryMode=new Button(this);countryMode.setText("SİLME İÇİN ÜLKE SEÇ");countryMode.setTextSize(11);countryMode.setPadding(dp(3),0,dp(3),0);countryMode.setFocusable(true);countryMode.setFocusableInTouchMode(true);
+        left.addView(countryMode,new LinearLayout.LayoutParams(-1,dp(36)));
+        LinearLayout countryDeleteRow=new LinearLayout(this);countryDeleteRow.setOrientation(LinearLayout.HORIZONTAL);
+        left.addView(countryDeleteRow,new LinearLayout.LayoutParams(-1,dp(40)));
+        Button countrySingle=new Button(this),countryMulti=new Button(this);
+        countrySingle.setText("TEKLİ SİL");countryMulti.setText("ÇOKLU SİL");
+        for(Button button:new Button[]{countrySingle,countryMulti}){
+            button.setTextSize(11);button.setPadding(dp(2),0,dp(2),0);button.setFocusable(true);button.setFocusableInTouchMode(true);
+            countryDeleteRow.addView(button,new LinearLayout.LayoutParams(0,-1,1));
+        }
+        TextView countryInfo=addText(left,"OK: Liste seçimi | ←: Silme",12);
+        Runnable showCountrySelection=()->countryInfo.setText(countryDeleteMode[0]?"OK: Ülke seç | "+checkedCountries.size()+" seçili":"OK: Liste seçimi | ←: Silme");
+        countryMode.setOnClickListener(v->{
+            countryDeleteMode[0]=!countryDeleteMode[0];checkedCountries.clear();list.clearChoices();
+            list.setChoiceMode(countryDeleteMode[0]?ListView.CHOICE_MODE_NONE:ListView.CHOICE_MODE_SINGLE);
+            countryMode.setText(countryDeleteMode[0]?"LİSTE SEÇİMİNE DÖN":"SİLME İÇİN ÜLKE SEÇ");
+            showCountrySelection.run();adapter.notifyDataSetChanged();list.requestFocus();
+        });
         LinearLayout right=new LinearLayout(this);right.setOrientation(LinearLayout.VERTICAL);right.setPadding(dp(8),0,0,0);body.addView(right,new LinearLayout.LayoutParams(0,-1,3));
         TextView heading=addText(right,"KANALLAR",14);
         ListView scroll=new ListView(this);scroll.setFocusable(true);scroll.setFocusableInTouchMode(true);right.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
@@ -838,7 +889,7 @@ public class MainActivity extends Activity {
             current[0]=index;String label=labels.get(index);Map<String,String> channels=groups.get(label);
             heading.setText(label+" — "+channels.size()+" kayıt");checkedChannels.clear();
             channelsShown.clear();channelsShown.addAll(channels.entrySet());showSelection.run();
-            channelAdapter.notifyDataSetChanged();scroll.setSelection(0);list.setItemChecked(index,true);
+            channelAdapter.notifyDataSetChanged();scroll.setSelection(0);if(!countryDeleteMode[0])list.setItemChecked(index,true);
         };
         scroll.setOnItemClickListener((parent,view,position,id)->{
             if(position<0||position>=channelsShown.size())return;
@@ -859,8 +910,26 @@ public class MainActivity extends Activity {
             });
         };
         singleDelete.setOnClickListener(v->requestChannelDelete.accept(1));multiDelete.setOnClickListener(v->requestChannelDelete.accept(2));
+        java.util.function.IntConsumer requestCountryDelete=minimum->{
+            if(!countryDeleteMode[0]){
+                Toast.makeText(this,"Önce silme için ülke seçin.",Toast.LENGTH_SHORT).show();countryMode.performClick();return;
+            }
+            if(minimum==1&&checkedCountries.size()!=1){Toast.makeText(this,"Tekli silme için bir ülke/listesi seçin.",Toast.LENGTH_SHORT).show();return;}
+            if(minimum==2&&checkedCountries.size()<2){Toast.makeText(this,"Çoklu silme için en az iki ülke/listesi seçin.",Toast.LENGTH_SHORT).show();return;}
+            String nextLabel=current[0]>=0&&current[0]<labels.size()&&!checkedCountries.contains(labels.get(current[0]))?labels.get(current[0]):null;
+            confirmCountryGroupDelete(checkedCountries,groupIds,snapshot,()->{
+                if(browser[0]!=null)browser[0].dismiss();showCountryBrowser(nextLabel);
+            });
+        };
+        countrySingle.setOnClickListener(v->requestCountryDelete.accept(1));countryMulti.setOnClickListener(v->requestCountryDelete.accept(2));
         list.setOnItemClickListener((parent,view,position,id)->{
             display.accept(position);
+            if(countryDeleteMode[0]){
+                String label=labels.get(position);
+                if(!checkedCountries.add(label))checkedCountries.remove(label);
+                if(view instanceof CheckedTextView)((CheckedTextView)view).setChecked(checkedCountries.contains(label));
+                showCountrySelection.run();return;
+            }
             ArrayList<String> ids=groupIds.get(labels.get(position));
             String[] titles=new String[ids.size()];boolean[] checks=new boolean[ids.size()];
             for(int i=0;i<ids.size();i++){String folderId=ids.get(i);Map<String,String> entries=saved.get(folderId);if(entries==null){Toast.makeText(this,"Liste değişti. Pencereyi kapatıp yeniden açın.",Toast.LENGTH_SHORT).show();return;}titles[i]=folderId+" ("+entries.size()+")";checks[i]=selected.contains(folderId);}
@@ -874,8 +943,16 @@ public class MainActivity extends Activity {
         android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this).setTitle("ÜLKELER VE KANALLAR").setView(body).setPositiveButton("Kapat",null).create();browser[0]=dialog;dialog.show();
         if(dialog.getWindow()!=null)dialog.getWindow().setLayout((int)(getResources().getDisplayMetrics().widthPixels*.88f),(int)(getResources().getDisplayMetrics().heightPixels*.82f));
         Button close=dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE);close.setFocusable(true);close.setFocusableInTouchMode(true);close.setTextColor(Color.WHITE);
-        for(android.view.View view:new android.view.View[]{list,scroll,singleDelete,multiDelete,close}){browserFocus(view,false);if(view instanceof Button)((Button)view).setTextColor(Color.WHITE);view.setOnFocusChangeListener((v,focused)->browserFocus(v,focused));}
-        list.setOnKeyListener((v,key,event)->{if(event.getAction()==android.view.KeyEvent.ACTION_DOWN&&key==android.view.KeyEvent.KEYCODE_DPAD_RIGHT){scroll.requestFocus();return true;}return false;});
+        for(android.view.View view:new android.view.View[]{list,countryMode,countrySingle,countryMulti,scroll,singleDelete,multiDelete,close}){browserFocus(view,false);if(view instanceof Button)((Button)view).setTextColor(Color.WHITE);view.setOnFocusChangeListener((v,focused)->browserFocus(v,focused));}
+        list.setOnKeyListener((v,key,event)->{
+            if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;
+            if(key==android.view.KeyEvent.KEYCODE_DPAD_RIGHT){scroll.requestFocus();return true;}
+            if(key==android.view.KeyEvent.KEYCODE_DPAD_LEFT||(key==android.view.KeyEvent.KEYCODE_DPAD_DOWN&&list.getSelectedItemPosition()==labels.size()-1)){countryMode.requestFocus();return true;}
+            return false;
+        });
+        countryMode.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_UP:case android.view.KeyEvent.KEYCODE_DPAD_LEFT:list.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:scroll.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:countrySingle.requestFocus();return true;default:return false;}});
+        countrySingle.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:case android.view.KeyEvent.KEYCODE_DPAD_UP:countryMode.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:countryMulti.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:close.requestFocus();return true;default:return false;}});
+        countryMulti.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:countrySingle.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_UP:countryMode.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:singleDelete.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:close.requestFocus();return true;default:return false;}});
         scroll.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:list.requestFocus();list.setSelection(current[0]);return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:singleDelete.requestFocus();return true;default:return false;}});
         singleDelete.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:case android.view.KeyEvent.KEYCODE_DPAD_UP:scroll.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:multiDelete.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:close.requestFocus();return true;default:return false;}});
         multiDelete.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:singleDelete.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_UP:scroll.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:case android.view.KeyEvent.KEYCODE_DPAD_DOWN:close.requestFocus();return true;default:return false;}});
