@@ -1069,6 +1069,92 @@ public class MainActivity extends Activity {
         });
         list.requestFocus();list.setSelection(Math.max(0,initial));
     }
+    // Report analysis is read-only. Only validated numeric aggregates leave the app.
+    private boolean aiReportBusy=false;
+    private LinkedHashMap<String,Integer> aiReportCounts(String report)throws IOException{
+        String[] keys={"Toplam kanal","Taranan","Kalan","Kaliteyi geçen (ham)","Düşük kalite","Açılmayan / hata","Takılan","Zaman aşımı","Sistem hatası","Diğer","SQLite kayıt sayısı"};
+        Set<String> allowed=new HashSet<>(Arrays.asList(keys));
+        LinkedHashMap<String,Integer> counts=new LinkedHashMap<>();
+        for(String line:report.split("\\r?\\n")){
+            int sep=line.indexOf(" : ");if(sep<0)continue;
+            String label=line.substring(0,sep),value=line.substring(sep+3).trim();
+            if(!allowed.contains(label))continue;
+            if(counts.containsKey(label)||!value.matches("[0-9]{1,9}"))throw new IOException("Rapor sayı biçimi");
+            counts.put(label,Integer.parseInt(value));
+        }
+        if(counts.size()!=keys.length)throw new IOException("Eksik rapor sayacı");
+        LinkedHashMap<String,Integer> ordered=new LinkedHashMap<>();
+        for(String key:keys)ordered.put(key,counts.get(key));
+        return ordered;
+    }
+    private String localAiReportSummary(Map<String,Integer> c){
+        int total=c.get("Toplam kanal"),done=c.get("Taranan"),passed=c.get("Kaliteyi geçen (ham)"),recorded=c.get("SQLite kayıt sayısı");
+        long classified=(long)passed+c.get("Düşük kalite")+c.get("Açılmayan / hata")+c.get("Takılan")+c.get("Zaman aşımı")+c.get("Sistem hatası")+c.get("Diğer");
+        boolean consistent=done<=total&&recorded==done&&classified==recorded&&c.get("Kalan")==Math.max(0,total-done);
+        StringBuilder summary=new StringBuilder("SAYISAL KONTROL\n");
+        summary.append("İlerleme: ").append(total>0?String.format(Locale.ROOT,"%.1f%%",100.0*done/total):"Veri yok").append('\n');
+        summary.append("Kaliteyi geçme oranı (taranan): ").append(done>0?String.format(Locale.ROOT,"%.1f%%",100.0*passed/done):"Veri yok").append('\n');
+        summary.append("SQLite sayaçları: ").append(consistent?"Uyumlu":"Kontrol gerekli").append('\n');
+        if(c.get("Sistem hatası")>0)summary.append("Sistem hatası kaydı var; nedenini belirlemek için cihaz hata günlüğü gerekir.\n");
+        if(c.get("Zaman aşımı")>0||c.get("Takılan")>0)summary.append("Zaman aşımı veya takılma kaydı var; tek başına ağ ya da RAM arızasını kanıtlamaz.\n");
+        if(done<total)summary.append("Tarama henüz tamamlanmamış; kalan kanallar değerlendirilmiyor.\n");
+        return summary.toString().trim();
+    }
+    private String askAiReport(Map<String,Integer> counts,String key)throws Exception{
+        JSONArray models=aiRequest("/v1/models",null,key).getJSONArray("data");
+        if(models.length()==0)throw new IOException("Sunucu erişilebilir fakat model yüklü değil.");
+        String model=models.getJSONObject(0).getString("id");
+        JSONObject numeric=new JSONObject();
+        for(Map.Entry<String,Integer> item:counts.entrySet())numeric.put(item.getKey(),item.getValue());
+        JSONArray messages=new JSONArray();
+        messages.put(new JSONObject().put("role","system").put("content",
+            "Yalnızca verilen tarama sayılarıyla Türkçe, kısa ve okunabilir teknik bir değerlendirme hazırla. Sonuç, olası nedenler ve güvenli kontrol önerileri ver. RAM, ağ, SQLite arızası veya kaynak durumunu ölçülmüş gerçek gibi sunma. Eksik veriyi açıkça belirt. Kanal adresi, dış bağlantı, hesap bilgisi, sistem komutu veya otomatik işlem isteme. En fazla 5 kısa madde."));
+        messages.put(new JSONObject().put("role","user").put("content",numeric.toString()));
+        JSONObject payload=new JSONObject().put("model",model).put("messages",messages).put("temperature",0.2).put("max_tokens",200).put("stream",false);
+        String answer=aiRequest("/v1/chat/completions",payload,key).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content").trim();
+        if(answer.isEmpty())throw new IOException("Boş AI yanıtı");
+        return answer.length()>4000?answer.substring(0,4000):answer;
+    }
+    private void showAiReportAnalysis(String report){
+        if(aiReportBusy){Toast.makeText(this,"AI analizi zaten sürüyor.",Toast.LENGTH_SHORT).show();return;}
+        final LinkedHashMap<String,Integer> counts;
+        try{counts=aiReportCounts(report);}catch(Exception e){Toast.makeText(this,"Rapor sayaçları okunamadı.",Toast.LENGTH_SHORT).show();return;}
+        String local=localAiReportSummary(counts);
+        final String key=aiKey;
+        ScrollView scroll=new ScrollView(this);scroll.setFocusable(true);scroll.setFocusableInTouchMode(true);
+        scroll.setBackgroundColor(Color.rgb(15,23,42));scroll.setFillViewport(true);
+        TextView text=new TextView(this);text.setTextColor(Color.WHITE);text.setTextSize(15);text.setPadding(dp(16),dp(12),dp(16),dp(12));
+        text.setText(local+(key.isEmpty()?"\n\nPocketPal kapalı. AI AYARLARI bölümünden etkinleştirebilirsiniz.":"\n\nPocketPal analizi hazırlanıyor..."));
+        scroll.addView(text,new ScrollView.LayoutParams(-1,-2));
+        android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this).setTitle("AI TARAMA ANALİZİ")
+            .setView(scroll).setPositiveButton("Kapat",null).create();
+        dialog.show();
+        if(dialog.getWindow()!=null)dialog.getWindow().setLayout((int)(getResources().getDisplayMetrics().widthPixels*.86f),(int)(getResources().getDisplayMetrics().heightPixels*.78f));
+        Button close=dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE);
+        close.setFocusable(true);close.setFocusableInTouchMode(true);close.setTextColor(Color.WHITE);browserFocus(close,false);
+        close.setOnFocusChangeListener((v,focused)->browserFocus(v,focused));
+        scroll.setOnKeyListener((v,keyCode,event)->{
+            if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;
+            if(keyCode==android.view.KeyEvent.KEYCODE_DPAD_RIGHT||(keyCode==android.view.KeyEvent.KEYCODE_DPAD_DOWN&&!scroll.canScrollVertically(1))){close.requestFocus();return true;}
+            return false;
+        });
+        close.setOnKeyListener((v,keyCode,event)->{
+            if(event.getAction()==android.view.KeyEvent.ACTION_DOWN&&(keyCode==android.view.KeyEvent.KEYCODE_DPAD_UP||keyCode==android.view.KeyEvent.KEYCODE_DPAD_LEFT)){scroll.requestFocus();return true;}return false;
+        });
+        scroll.requestFocus();
+        if(key.isEmpty())return;
+        aiReportBusy=true;
+        new Thread(()->{
+            String analysis;
+            try{analysis="\n\nPOCKETPAL AI YORUMU (öneri, kesin teşhis değil)\n"+askAiReport(counts,key);}
+            catch(Exception e){analysis="\n\nAI analizi alınamadı: "+aiError(e)+"\nSayısal kontrol yukarıda kullanılabilir.";}
+            final String message=local+analysis;
+            runOnUiThread(()->{
+                aiReportBusy=false;
+                if(!isDestroyed()&&!isFinishing()&&dialog.isShowing())text.setText(message);
+            });
+        },"DilekciAiReport").start();
+    }
     private void showScanReport(){
         LinearLayout body=new LinearLayout(this);body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(dp(8),dp(8),dp(8),dp(8));body.setBackgroundColor(Color.rgb(15,23,42));
@@ -1078,20 +1164,20 @@ public class MainActivity extends Activity {
         scroll.addView(table,new ScrollView.LayoutParams(-1,-2));body.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
         LinearLayout row1=new LinearLayout(this),row2=new LinearLayout(this);
         body.addView(row1,new LinearLayout.LayoutParams(-1,dp(44)));body.addView(row2,new LinearLayout.LayoutParams(-1,dp(44)));
-        Button refresh=new Button(this),save=new Button(this),history=new Button(this),removeOne=new Button(this),removeMany=new Button(this),send=new Button(this),research=new Button(this);
-        Button[] buttons={refresh,save,history,removeOne,removeMany,send,research};
-        String[] labels={"GÜNCELLE","KAYDET","KAYITLAR","TEKLİ SİL","ÇOKLU SİL","GÖNDER","ARAŞTIRMA"};
+        Button refresh=new Button(this),save=new Button(this),history=new Button(this),aiAnalyze=new Button(this),removeOne=new Button(this),removeMany=new Button(this),send=new Button(this),research=new Button(this);
+        Button[] buttons={refresh,save,history,aiAnalyze,removeOne,removeMany,send,research};
+        String[] labels={"GÜNCELLE","KAYDET","KAYITLAR","AI ANALİZ","TEKLİ SİL","ÇOKLU SİL","GÖNDER","ARAŞTIRMA"};
         for(int i=0;i<buttons.length;i++){
             Button button=buttons[i];button.setText(labels[i]);button.setTextSize(12);button.setMaxLines(2);
             button.setPadding(dp(3),0,dp(3),0);button.setFocusable(true);button.setFocusableInTouchMode(true);
-            (i<3?row1:row2).addView(button,new LinearLayout.LayoutParams(0,-1,1));
+            (i<4?row1:row2).addView(button,new LinearLayout.LayoutParams(0,-1,1));
         }
         android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this).setTitle("TARAMA SONUÇ ÇİZELGESİ").setView(body).setPositiveButton("Kapat",null).create();
         final String[] shown={null};final File[] chosen={null};final boolean[] busy={false};
         Runnable updateButtons=()->{
             refresh.setEnabled(!busy[0]);history.setEnabled(!busy[0]);research.setEnabled(!busy[0]);
             save.setEnabled(!busy[0]&&shown[0]!=null&&chosen[0]==null);
-            removeOne.setEnabled(!busy[0]);removeMany.setEnabled(!busy[0]);send.setEnabled(!busy[0]&&shown[0]!=null);
+            removeOne.setEnabled(!busy[0]);removeMany.setEnabled(!busy[0]);send.setEnabled(!busy[0]&&shown[0]!=null);aiAnalyze.setEnabled(!busy[0]&&shown[0]!=null);
         };
         java.util.function.Consumer<File> load=file->{
             if(busy[0])return;
@@ -1110,6 +1196,7 @@ public class MainActivity extends Activity {
             },"DilekciReportRead").start();
         };
         refresh.setOnClickListener(v->load.accept(null));
+        aiAnalyze.setOnClickListener(v->{if(!busy[0]&&shown[0]!=null)showAiReportAnalysis(shown[0]);});
         save.setOnClickListener(v->{
             if(busy[0]||shown[0]==null||chosen[0]!=null)return;
             final String report=shown[0];busy[0]=true;updateButtons.run();
@@ -1181,7 +1268,7 @@ public class MainActivity extends Activity {
         }
         browserFocus(close,false);close.setTextColor(Color.WHITE);
         close.setOnFocusChangeListener((v,focused)->browserFocus(v,focused));
-        Button[][] focusRows={{refresh,save,history},{removeOne,removeMany,send,research},{close}};
+        Button[][] focusRows={{refresh,save,history,aiAnalyze},{removeOne,removeMany,send,research},{close}};
         for(int row=0;row<focusRows.length;row++)for(int col=0;col<focusRows[row].length;col++){
             final int rr=row,cc=col;
             focusRows[row][col].setOnKeyListener((v,key,event)->{
