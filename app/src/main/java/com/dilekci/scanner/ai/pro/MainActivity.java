@@ -1587,6 +1587,7 @@ public class MainActivity extends Activity {
         for(String[] source:sources){
             boolean shared="TDTChannels".equals(source[0])||"Teleonline".equals(source[0]);
             HttpsURLConnection c=null; int added=0;
+            int rows=0,filtered=0,eligibleRows=0,duplicates=0;
             try{
                 c=(HttpsURLConnection)new URL(source[1]).openConnection();
                 c.setInstanceFollowRedirects(false);c.setConnectTimeout(8000);c.setReadTimeout(15000);
@@ -1598,6 +1599,7 @@ public class MainActivity extends Activity {
                 for(String raw:data.split("\\r?\\n")){
                     String line=raw.trim();
                     if(line.startsWith("#EXTINF:")){
+                        if(shared)rows++;
                         int comma=line.lastIndexOf(',');name=comma<0?null:line.substring(comma+1).trim();
                         nation=playlistAttr(line,"tvg-country").toUpperCase(Locale.ROOT);
                         group=playlistAttr(line,"group-title").toLowerCase(Locale.ROOT);
@@ -1605,7 +1607,8 @@ public class MainActivity extends Activity {
                         if(name!=null&&!name.isEmpty()&&!group.matches(".*(adult|xxx|porn|radio|18\\+).*")){
                             if(shared){
                                 // Reject ambiguous titles, other countries, and non-RTVE hosts.
-                                if(!sharedSpanishPublicCandidate(name,nation,line)){name=null;continue;}
+                                if(!sharedSpanishPublicCandidate(name,nation,line)){filtered++;name=null;continue;}
+                                eligibleRows++;
                                 nation="ES";
                             }
                             if(!Arrays.asList(Locale.getISOCountries()).contains(nation))nation="";
@@ -1614,6 +1617,7 @@ public class MainActivity extends Activity {
                                 if("https".equals(u.getProtocol())&&u.getUserInfo()==null&&u.getQuery()==null&&u.getRef()==null&&!u.getHost().isEmpty()&&u.getPath().toLowerCase(Locale.ROOT).endsWith(".m3u8")){
                                     String label=nation.isEmpty()?"Bilinmeyen ülke":new Locale("",nation).getDisplayCountry(new Locale("tr","TR"));
                                     if(found.putIfAbsent(u.toExternalForm(),"*".equals(country)?label+" | "+name:name)==null)added++;
+                                    else if(shared)duplicates++;
                                 }
                             }catch(Exception ignored){}
                         }
@@ -1621,6 +1625,7 @@ public class MainActivity extends Activity {
                     }
                 }
                 extraCatalogReport+=" | "+source[0]+": "+added+" ek aday";
+                if(shared)extraCatalogReport+=" (okunan: "+rows+", teknik filtreye uyan: "+eligibleRows+", kural reddi: "+filtered+", diğer/eksik: "+Math.max(0,rows-eligibleRows-filtered)+", aynı adres: "+duplicates+")";
             }catch(Exception e){extraCatalogReport+=" | "+source[0]+": erişim/biçim hatası";}
             finally{if(c!=null)c.disconnect();}
         }
