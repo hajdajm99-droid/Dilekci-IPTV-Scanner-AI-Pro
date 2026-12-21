@@ -586,7 +586,7 @@ public class MainActivity extends Activity {
         new android.app.AlertDialog.Builder(this).setTitle("Seçilen klasörler silinsin mi?").setMessage("Dışa aktarılan M3U dosyaları silinmez.").setNegativeButton("İptal",null).setPositiveButton("Sil",(d,w)->{LinkedHashMap<String,LinkedHashMap<String,String>> backup=new LinkedHashMap<>(saved);for(String id:ids)saved.remove(id);if(!persist()){saved.clear();saved.putAll(backup);result.setText("Silme kaydedilemedi.");return;}selected.removeAll(ids);renderFolders();if(after!=null)after.run();}).show();
     }
     // PocketPal: only the configured local endpoint; never follow redirects.
-    private static final String AI_BASE="http://192.168.1.100:8080";
+    private static final String AI_BASE="http://192.168.1.102:8080";
     private volatile String aiKey="";
     private static final String AI_ALIAS="pocketpal_api_v10";
     private android.content.SharedPreferences aiPrefs(){return getSharedPreferences("pocketpal_settings_v10",MODE_PRIVATE);}
