@@ -1439,9 +1439,10 @@ public class MainActivity extends Activity {
         return getSharedPreferences("worldtv_inventory_report_v1",MODE_PRIVATE);
     }
     private void showCatalogFileMenu(){
-        String[] options={"İzinli JSON kaynak kataloğu yükle","World TV envanterini karşılaştır","Son kayıtlı karşılaştırma"};
+        String[] options={"İzinli JSON kaynak kataloğu yükle","World TV envanterini karşılaştır","Son kayıtlı karşılaştırma","Scanner envanterini dışa aktar"};
         new android.app.AlertDialog.Builder(this).setTitle("Katalog dosyası")
             .setItems(options,(d,i)->{
+                if(i==3){showScannerInventoryExport();return;}
                 if(i==2){
                     String saved=worldCatalogInventoryPrefs().getString("report","");
                     new android.app.AlertDialog.Builder(this).setTitle("Kayıtlı karşılaştırma")
@@ -1455,6 +1456,70 @@ public class MainActivity extends Activity {
                     startActivityForResult(pick,i==0?62:63);
                 }catch(Exception e){Toast.makeText(this,"Dosya seçici açılamadı.",Toast.LENGTH_LONG).show();}
             }).setNegativeButton("Geri",(d,w)->showExtraCatalogs()).show();
+    }
+    private LinkedHashMap<String,String> scannerInventoryFamilies(){
+        LinkedHashMap<String,String> families=new LinkedHashMap<>();
+        for(String name:Arrays.asList("IPTV-ORG","Broadcast Atlas","Nexonic IPTV","FreecastHub"))families.put(name,"ALL");
+        families.put("TDTChannels","ES");families.put("Teleonline","ES");
+        return families;
+    }
+    // Metadata only: no stream addresses, API keys or custom source URLs are exported.
+    private void showScannerInventoryExport(){
+        LinkedHashMap<String,String> families=scannerInventoryFamilies();
+        StringBuilder preview=new StringBuilder("Yerleşik katalog aileleri: ").append(families.size());
+        for(Map.Entry<String,String> entry:families.entrySet())preview.append("\n • ").append(entry.getKey()).append(" (").append(entry.getValue()).append(")");
+        preview.append("\n\nES kapsamı sınırlı testtir. Yalnızca katalog adı, ülke kapsamı ve kayıt durumu aktarılır. Yayın izni veya oynatma doğrulanmış değildir.");
+        new android.app.AlertDialog.Builder(this).setTitle("Scanner katalog envanteri").setMessage(preview.toString())
+            .setNegativeButton("Geri",(d,w)->showCatalogFileMenu())
+            .setPositiveButton("JSON dışa aktar",(d,w)->exportScannerInventory()).show();
+    }
+    private boolean exportingScannerInventory=false;
+    private void exportScannerInventory(){
+        if(exportingScannerInventory)return;
+        if(android.os.Build.VERSION.SDK_INT<29){
+            Toast.makeText(this,"Bu dışa aktarım Android 10 ve üzerini gerektirir.",Toast.LENGTH_LONG).show();return;
+        }
+        exportingScannerInventory=true;
+        new Thread(()->{
+            String name="Dilekci_Scanner_Katalog_Envanteri_"+System.currentTimeMillis()+"_"+UUID.randomUUID().toString().substring(0,8)+".json";
+            Uri created=null;boolean success=false;
+            android.content.ContentResolver resolver=getApplicationContext().getContentResolver();
+            try{
+                JSONArray rows=new JSONArray();
+                for(Map.Entry<String,String> entry:scannerInventoryFamilies().entrySet()){
+                    rows.put(new JSONObject().put("name",entry.getKey()).put("scope",entry.getValue()).put("state","builtin").put("rights_verified",false));
+                }
+                File[] files=extraCatalogDirectory().listFiles((parent,n)->n.endsWith(".json"));
+                int other=extraCatalogPrefs().getStringSet("urls",Collections.emptySet()).size()+(files==null?0:files.length);
+                String json=new JSONObject().put("schema","dilekci.catalog.inventory.v1").put("application","scanner")
+                    .put("catalogs",rows).put("other_saved_count",other).put("rights_verified",false).toString(2);
+                android.content.ContentValues values=new android.content.ContentValues();
+                values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,name);
+                values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"application/json");
+                values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,android.os.Environment.DIRECTORY_DOWNLOADS+"/Dilekci_AI/");
+                values.put(android.provider.MediaStore.MediaColumns.IS_PENDING,1);
+                created=resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,values);
+                if(created==null)throw new IOException("Dosya oluşturulamadı");
+                try(OutputStream out=resolver.openOutputStream(created,"w")){
+                    if(out==null)throw new IOException("Dosya açılamadı");
+                    out.write(json.getBytes(StandardCharsets.UTF_8));
+                }
+                android.content.ContentValues ready=new android.content.ContentValues();
+                ready.put(android.provider.MediaStore.MediaColumns.IS_PENDING,0);
+                if(resolver.update(created,ready,null,null)!=1)throw new IOException("Dosya yayınlanamadı");
+                success=true;
+            }catch(Exception e){
+                if(created!=null)try{resolver.delete(created,null,null);}catch(Exception ignored){}
+            }
+            final boolean ok=success;
+            runOnUiThread(()->{
+                exportingScannerInventory=false;
+                if(isDestroyed()||isFinishing())return;
+                new android.app.AlertDialog.Builder(this).setTitle("Scanner katalog envanteri")
+                    .setMessage(ok?"İndirilenler/Dilekci_AI/\n"+name+"\n\nYalnızca katalog bilgileri kaydedildi.":"JSON kaydedilemedi. Mevcut kayıtlar değiştirilmedi.")
+                    .setPositiveButton("Tamam",(d,w)->showCatalogFileMenu()).show();
+            });
+        },"ScannerCatalogExport").start();
     }
     private boolean importingWorldInventory=false;
     private void importWorldCatalogInventory(Uri uri){
@@ -1498,7 +1563,7 @@ public class MainActivity extends Activity {
         known.put("TDTChannels","ES");known.put("Kodinerds","DE,AT,CH");known.put("IPTV-COM","BR");
         known.put("ColdOpen","ALL");known.put("M3UPT","PT");
         if(rows.length()<1||rows.length()>known.size())throw new IOException("Satır sayısı");
-        Set<String> local=new LinkedHashSet<>(Arrays.asList("IPTV-ORG","Broadcast Atlas","Nexonic IPTV","FreecastHub","TDTChannels","Teleonline"));
+        Set<String> local=scannerInventoryFamilies().keySet();
         Set<String> seen=new HashSet<>(),configured=new HashSet<>();
         ArrayList<String> shared=new ArrayList<>(),missing=new ArrayList<>(),pending=new ArrayList<>(),scannerOnly=new ArrayList<>();
         for(int i=0;i<rows.length();i++){
