@@ -229,6 +229,10 @@ public class MainActivity extends Activity {
             if(result==RESULT_OK&&data!=null&&data.getData()!=null)importExtraCatalogFile(data.getData());
             return;
         }
+        if(request==63){
+            if(result==RESULT_OK&&data!=null&&data.getData()!=null)importWorldCatalogInventory(data.getData());
+            return;
+        }
         if(request!=61 || result!=RESULT_OK || data==null) return;
         LinkedHashSet<Uri> uris=new LinkedHashSet<>();
         if(data.getData()!=null)uris.add(data.getData());
@@ -1418,11 +1422,7 @@ public class MainActivity extends Activity {
         new android.app.AlertDialog.Builder(this).setTitle("İzinli ek katalog")
             .setMessage(extraCatalogInventory()+"\n\nYalnızca otomatik erişim ve yayın kullanım izni bulunan JSON kataloglarını ekleyin. Biçim: country, name, website, url, is_nsfw, authorized alanları olan JSON dizisi.")
             .setView(field).setNegativeButton("İptal",null)
-            .setNeutralButton("Dosyadan yükle",(d,w)->{
-                Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT);
-                pick.addCategory(Intent.CATEGORY_OPENABLE);pick.setType("*/*");
-                startActivityForResult(pick,62);
-            })
+            .setNeutralButton("Dosyadan yükle",(d,w)->showCatalogFileMenu())
             .setPositiveButton("Ekle",(d,w)->{
                 try{
                     URL u=new URL(field.getText().toString().trim());
@@ -1434,6 +1434,102 @@ public class MainActivity extends Activity {
                 }catch(Exception e){result.setText("Katalog kaydedilemedi. HTTPS adresini kontrol edin.");}
             }).show();
     }
+    // Separate, metadata-only comparison. Never enters the source or channel stores.
+    private android.content.SharedPreferences worldCatalogInventoryPrefs(){
+        return getSharedPreferences("worldtv_inventory_report_v1",MODE_PRIVATE);
+    }
+    private void showCatalogFileMenu(){
+        String[] options={"İzinli JSON kaynak kataloğu yükle","World TV envanterini karşılaştır","Son kayıtlı karşılaştırma"};
+        new android.app.AlertDialog.Builder(this).setTitle("Katalog dosyası")
+            .setItems(options,(d,i)->{
+                if(i==2){
+                    String saved=worldCatalogInventoryPrefs().getString("report","");
+                    new android.app.AlertDialog.Builder(this).setTitle("Kayıtlı karşılaştırma")
+                        .setMessage(saved.isEmpty()?"Henüz karşılaştırma kaydedilmedi.":saved)
+                        .setPositiveButton("Tamam",(dialog,w)->showCatalogFileMenu()).show();
+                    return;
+                }
+                try{
+                    Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    pick.addCategory(Intent.CATEGORY_OPENABLE);pick.setType("*/*");
+                    startActivityForResult(pick,i==0?62:63);
+                }catch(Exception e){Toast.makeText(this,"Dosya seçici açılamadı.",Toast.LENGTH_LONG).show();}
+            }).setNegativeButton("Geri",(d,w)->showExtraCatalogs()).show();
+    }
+    private boolean importingWorldInventory=false;
+    private void importWorldCatalogInventory(Uri uri){
+        if(importingWorldInventory)return;
+        importingWorldInventory=true;
+        new Thread(()->{
+            String report=null;
+            try(InputStream in=getContentResolver().openInputStream(uri)){
+                if(in==null)throw new IOException("Dosya açılamadı");
+                report=compareWorldCatalogInventory(new String(bounded(in,32*1024),StandardCharsets.UTF_8).replaceFirst("^\\uFEFF",""));
+            }catch(Exception ignored){}
+            final String comparison=report;
+            runOnUiThread(()->{
+                importingWorldInventory=false;
+                if(isFinishing()||isDestroyed())return;
+                if(comparison==null){
+                    new android.app.AlertDialog.Builder(this).setTitle("Envanter okunamadı")
+                        .setMessage("World TV envanteri v1 biçiminde, en fazla 32 KB olan bir dosya seçin. Mevcut kayıtlar değiştirilmedi.")
+                        .setPositiveButton("Tamam",(d,w)->showCatalogFileMenu()).show();
+                    return;
+                }
+                new android.app.AlertDialog.Builder(this).setTitle("Ortak katalog karşılaştırması").setMessage(comparison)
+                    .setNegativeButton("Kapat",null)
+                    .setPositiveButton("Raporu kaydet",(d,w)->{
+                        boolean ok=worldCatalogInventoryPrefs().edit().putString("report",comparison).commit();
+                        Toast.makeText(this,ok?"Yalnızca karşılaştırma raporu kaydedildi.":"Rapor kaydedilemedi.",Toast.LENGTH_LONG).show();
+                    }).show();
+            });
+        },"WorldCatalogInventory").start();
+    }
+    private String compareWorldCatalogInventory(String json)throws Exception{
+        JSONObject root=new JSONObject(json);
+        if(root.length()!=5||!"dilekci.catalog.inventory.v1".equals(root.optString("schema"))
+            ||!"worldtv".equals(root.optString("application"))||!Boolean.FALSE.equals(root.opt("rights_verified"))
+            ||!(root.opt("other_saved_count") instanceof Number))throw new IOException("Biçim");
+        int other=root.getInt("other_saved_count");
+        if(other<0||other>40||root.getDouble("other_saved_count")!=other)throw new IOException("Sayı");
+        JSONArray rows=root.getJSONArray("catalogs");
+        LinkedHashMap<String,String> known=new LinkedHashMap<>();
+        for(String name:Arrays.asList("IPTV-ORG","Doubo","Broadcast Atlas","Teleonline","Free-TV","Nexonic IPTV","FreecastHub"))known.put(name,"ALL");
+        known.put("TDTChannels","ES");known.put("Kodinerds","DE,AT,CH");known.put("IPTV-COM","BR");
+        known.put("ColdOpen","ALL");known.put("M3UPT","PT");
+        if(rows.length()<1||rows.length()>known.size())throw new IOException("Satır sayısı");
+        Set<String> local=new LinkedHashSet<>(Arrays.asList("IPTV-ORG","Broadcast Atlas","Nexonic IPTV","FreecastHub","TDTChannels","Teleonline"));
+        Set<String> seen=new HashSet<>(),configured=new HashSet<>();
+        ArrayList<String> shared=new ArrayList<>(),missing=new ArrayList<>(),pending=new ArrayList<>(),scannerOnly=new ArrayList<>();
+        for(int i=0;i<rows.length();i++){
+            JSONObject row=rows.getJSONObject(i);
+            String name=row.getString("name"),scope=row.getString("scope"),state=row.getString("state");
+            if(row.length()!=4||!known.containsKey(name)||!known.get(name).equals(scope)||!seen.add(name)
+                ||!Boolean.FALSE.equals(row.opt("rights_verified")))throw new IOException("Katalog alanı");
+            boolean extra="ColdOpen".equals(name)||"M3UPT".equals(name);
+            if(extra?(!"registered".equals(state)&&!"pending".equals(state)):!"builtin".equals(state))throw new IOException("Kayıt durumu");
+            if("pending".equals(state)){pending.add(name);continue;}
+            configured.add(name);
+            if(local.contains(name))shared.add(name+("TDTChannels".equals(name)||"Teleonline".equals(name)?" (Scanner: sınırlı ES testi)":""));
+            else missing.add(name);
+        }
+        for(String name:local)if(!configured.contains(name))scannerOnly.add(name);
+        StringBuilder report=new StringBuilder("World TV kayıtlı/yerleşik aile: ").append(configured.size())
+            .append("\nScanner yerleşik aile: ").append(local.size())
+            .append("\nOrtak aile: ").append(shared.size())
+            .append("\nYalnızca World TV: ").append(missing.size())
+            .append("\nYalnızca Scanner: ").append(scannerOnly.size())
+            .append("\nWorld TV bekleyen aday: ").append(pending.size())
+            .append("\nDiğer World TV katalog sayısı: ").append(other);
+        report.append("\n\nOrtak aileler:");
+        for(String name:shared)report.append("\n • ").append(name);
+        report.append("\n\nİnceleme bekleyen farklı aileler:");
+        for(String name:missing)report.append("\n • ").append(name);
+        if(!pending.isEmpty()){report.append("\nBekleyen adaylar:");for(String name:pending)report.append("\n • ").append(name);}
+        if(!scannerOnly.isEmpty()){report.append("\nYalnızca Scanner:");for(String name:scannerOnly)report.append("\n • ").append(name);}
+        return report.append("\n\nYalnızca envanter karşılaştırmasıdır. Yayın izni veya oynatma doğrulanmadı. Hiçbir kaynak etkinleştirilmedi, kanal kayıtları değiştirilmedi.").toString();
+    }
+
     private static final int EXTRA_CATALOG_LIMIT=8*1024*1024;
     private boolean importingExtraCatalog=false;
     private File extraCatalogDirectory(){return new File(getFilesDir(),"approved_local_catalogs_v10");}
