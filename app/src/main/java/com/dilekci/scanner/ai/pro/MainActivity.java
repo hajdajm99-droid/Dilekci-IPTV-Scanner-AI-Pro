@@ -1382,12 +1382,41 @@ public class MainActivity extends Activity {
     private android.content.SharedPreferences extraCatalogPrefs(){
         return getSharedPreferences("approved_catalogs_v10",MODE_PRIVATE);
     }
+    // Read-only inventory for comparing saved catalogue sources across devices.
+    // No network requests, playback, credentials, or changes to existing records.
+    private String extraCatalogInventory(){
+        Set<String> sources=new HashSet<>(extraCatalogPrefs().getStringSet("urls",Collections.emptySet()));
+        TreeMap<String,Integer> hosts=new TreeMap<>();
+        int unknown=0;
+        for(String source:sources){
+            try{
+                URL url=new URL(source);
+                String host=url.getHost().toLowerCase(Locale.ROOT);
+                if(!"https".equals(url.getProtocol())||host.isEmpty()||url.getUserInfo()!=null){unknown++;continue;}
+                hosts.put(host,hosts.getOrDefault(host,0)+1);
+            }catch(Exception e){unknown++;}
+        }
+        File dir=extraCatalogDirectory();
+        File[] local=dir.listFiles((parent,name)->name.endsWith(".json"));
+        StringBuilder info=new StringBuilder("Yerleşik katalog aileleri: 4 (World TV ile ortak)")
+            .append("\nKayıtlı HTTPS JSON katalogları: ").append(sources.size())
+            .append("\nCihazdaki JSON katalog dosyaları: ");
+        if(local!=null)info.append(local.length);
+        else info.append(dir.exists()?"Okunamadı":"0");
+        if(unknown>0)info.append("\nGeçersiz adres kaydı: ").append(unknown);
+        int shown=0;
+        for(Map.Entry<String,Integer> entry:hosts.entrySet()){
+            if(shown++>=20){info.append("\nDiğer alan adları: ").append(hosts.size()-20);break;}
+            info.append("\n • ").append(entry.getKey()).append(" (").append(entry.getValue()).append(")");
+        }
+        return info.append("\nSadece kayıt envanteri; yayın izni veya çalışması doğrulanmış değildir.").toString();
+    }
     private void showExtraCatalogs(){
         EditText field=new EditText(this);
         field.setHint("https://.../catalog.json");
         field.setSingleLine(true);
         new android.app.AlertDialog.Builder(this).setTitle("İzinli ek katalog")
-            .setMessage("Yalnızca otomatik erişim ve yayın kullanım izni bulunan JSON kataloglarını ekleyin. Biçim: country, name, website, url, is_nsfw, authorized alanları olan JSON dizisi.")
+            .setMessage(extraCatalogInventory()+"\n\nYalnızca otomatik erişim ve yayın kullanım izni bulunan JSON kataloglarını ekleyin. Biçim: country, name, website, url, is_nsfw, authorized alanları olan JSON dizisi.")
             .setView(field).setNegativeButton("İptal",null)
             .setNeutralButton("Dosyadan yükle",(d,w)->{
                 Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT);
