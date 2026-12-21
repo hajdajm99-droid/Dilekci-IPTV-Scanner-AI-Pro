@@ -1398,7 +1398,7 @@ public class MainActivity extends Activity {
         }
         File dir=extraCatalogDirectory();
         File[] local=dir.listFiles((parent,name)->name.endsWith(".json"));
-        StringBuilder info=new StringBuilder("Yerleşik katalog aileleri: 4 (World TV ile ortak)")
+        StringBuilder info=new StringBuilder("Yerleşik katalog aileleri: 6 (World TV ile ortak; 2 sınırlı İspanya testi)")
             .append("\nKayıtlı HTTPS JSON katalogları: ").append(sources.size())
             .append("\nCihazdaki JSON katalog dosyaları: ");
         if(local!=null)info.append(local.length);
@@ -1573,12 +1573,19 @@ public class MainActivity extends Activity {
     }
 
     private void discoverPublicPlaylists(String country,LinkedHashMap<String,String> found){
-        String[][] sources={
-            {"Nexonic", "https://nexonic-technologies.github.io/nexonic-iptv/playlists/verified.m3u"},
-            {"Broadcast Atlas", "https://broadcastatlas.com/official.m3u"},
-            {"FreeCastHub", "https://raw.githubusercontent.com/freecasthub/public-iptv/main/playlist.m3u"}
-        };
+        ArrayList<String[]> sources=new ArrayList<>(Arrays.asList(
+            new String[]{"Nexonic", "https://nexonic-technologies.github.io/nexonic-iptv/playlists/verified.m3u"},
+            new String[]{"Broadcast Atlas", "https://broadcastatlas.com/official.m3u"},
+            new String[]{"FreeCastHub", "https://raw.githubusercontent.com/freecasthub/public-iptv/main/playlist.m3u"}
+        ));
+        // Shared catalog pilot: public Spanish broadcaster news/children only.
+        // Catalog listings are candidates, not proof of stream permission.
+        if("ES".equals(country)||"*".equals(country)){
+            sources.add(new String[]{"TDTChannels", "https://www.tdtchannels.com/lists/tv.m3u"});
+            sources.add(new String[]{"Teleonline", "https://teleonline.github.io/listas/tv.m3u8"});
+        }
         for(String[] source:sources){
+            boolean shared="TDTChannels".equals(source[0])||"Teleonline".equals(source[0]);
             HttpsURLConnection c=null; int added=0;
             try{
                 c=(HttpsURLConnection)new URL(source[1]).openConnection();
@@ -1596,6 +1603,11 @@ public class MainActivity extends Activity {
                         group=playlistAttr(line,"group-title").toLowerCase(Locale.ROOT);
                     }else if(!line.isEmpty()&&!line.startsWith("#")){
                         if(name!=null&&!name.isEmpty()&&!group.matches(".*(adult|xxx|porn|radio|18\\+).*")){
+                            if(shared){
+                                // Reject ambiguous titles, other countries, and non-RTVE hosts.
+                                if(!sharedSpanishPublicCandidate(name,nation,line)){name=null;continue;}
+                                nation="ES";
+                            }
                             if(!Arrays.asList(Locale.getISOCountries()).contains(nation))nation="";
                             if("*".equals(country)||country.equals(nation))try{
                                 URL u=new URL(line);
@@ -1612,6 +1624,19 @@ public class MainActivity extends Activity {
             }catch(Exception e){extraCatalogReport+=" | "+source[0]+": erişim/biçim hatası";}
             finally{if(c!=null)c.disconnect();}
         }
+    }
+    private boolean sharedSpanishPublicCandidate(String name,String nation,String line){
+        if(!nation.isEmpty()&&!"ES".equals(nation))return false;
+        String title=name.trim().toLowerCase(Locale.ROOT);
+        if(!Arrays.asList("canal 24 horas","24 horas","24h","clan","clan internacional","clan international").contains(title))return false;
+        try{
+            URL u=new URL(line);
+            String host=u.getHost().toLowerCase(Locale.ROOT);
+            return "https".equals(u.getProtocol())&&(u.getPort()==-1||u.getPort()==443)
+                &&u.getUserInfo()==null&&u.getQuery()==null&&u.getRef()==null
+                &&(host.equals("rtve.es")||host.endsWith(".rtve.es"))
+                &&u.getPath().toLowerCase(Locale.ROOT).endsWith(".m3u8");
+        }catch(Exception e){return false;}
     }
     private String playlistAttr(String line,String key){
         java.util.regex.Matcher m=java.util.regex.Pattern.compile("(?:^|\\s)"+key+"=\"([^\"]*)\"").matcher(line);
