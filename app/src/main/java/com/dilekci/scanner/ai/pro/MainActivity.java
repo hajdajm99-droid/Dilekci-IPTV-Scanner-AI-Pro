@@ -233,6 +233,10 @@ public class MainActivity extends Activity {
             if(result==RESULT_OK&&data!=null&&data.getData()!=null)importWorldCatalogInventory(data.getData());
             return;
         }
+        if(request==64){
+            if(result==RESULT_OK&&data!=null&&data.getData()!=null)inspectReviewInventory(data.getData());
+            return;
+        }
         if(request!=61 || result!=RESULT_OK || data==null) return;
         LinkedHashSet<Uri> uris=new LinkedHashSet<>();
         if(data.getData()!=null)uris.add(data.getData());
@@ -1439,10 +1443,11 @@ public class MainActivity extends Activity {
         return getSharedPreferences("worldtv_inventory_report_v1",MODE_PRIVATE);
     }
     private void showCatalogFileMenu(){
-        String[] options={"İzinli JSON kaynak kataloğu yükle","World TV envanterini karşılaştır","Son kayıtlı karşılaştırma","Scanner envanterini dışa aktar"};
+        String[] options={"İzinli JSON kaynak kataloğu yükle","World TV envanterini karşılaştır","Son kayıtlı karşılaştırma","Scanner envanterini dışa aktar","Ek inceleme envanterini oku","Son ek envanter raporu"};
         new android.app.AlertDialog.Builder(this).setTitle("Katalog dosyası")
             .setItems(options,(d,i)->{
                 if(i==3){showScannerInventoryExport();return;}
+                if(i==5){showSavedReviewInventory();return;}
                 if(i==2){
                     String saved=worldCatalogInventoryPrefs().getString("report","");
                     new android.app.AlertDialog.Builder(this).setTitle("Kayıtlı karşılaştırma")
@@ -1453,10 +1458,79 @@ public class MainActivity extends Activity {
                 try{
                     Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT);
                     pick.addCategory(Intent.CATEGORY_OPENABLE);pick.setType("*/*");
-                    startActivityForResult(pick,i==0?62:63);
+                    startActivityForResult(pick,i==0?62:i==4?64:63);
                 }catch(Exception e){Toast.makeText(this,"Dosya seçici açılamadı.",Toast.LENGTH_LONG).show();}
             }).setNegativeButton("Geri",(d,w)->showExtraCatalogs()).show();
     }
+    // Review-only inventory, not a source catalog. No addresses, executable
+    // code or permissions are accepted or imported into the channel system.
+    private android.content.SharedPreferences reviewInventoryPrefs(){
+        return getSharedPreferences("review_inventory_summary_v1",MODE_PRIVATE);
+    }
+    private void showSavedReviewInventory(){
+        String report=reviewInventoryPrefs().getString("report","");
+        new android.app.AlertDialog.Builder(this).setTitle("Son ek envanter raporu")
+            .setMessage(report.isEmpty()?"Henüz ek envanter raporu kaydedilmedi.":report)
+            .setPositiveButton("Tamam",(d,w)->showCatalogFileMenu()).show();
+    }
+    private boolean inspectingReviewInventory=false;
+    private void inspectReviewInventory(Uri uri){
+        if(inspectingReviewInventory)return;
+        inspectingReviewInventory=true;
+        new Thread(()->{
+            String summary=null;
+            try(InputStream in=getContentResolver().openInputStream(uri)){
+                if(in==null)throw new IOException("Dosya okunamadı");
+                summary=summarizeReviewInventory(new String(bounded(in,64*1024),StandardCharsets.UTF_8).replaceFirst("^\uFEFF",""));
+            }catch(Exception ignored){}
+            final String report=summary;
+            runOnUiThread(()->{
+                inspectingReviewInventory=false;
+                if(isFinishing()||isDestroyed())return;
+                android.app.AlertDialog.Builder dialog=new android.app.AlertDialog.Builder(this)
+                    .setTitle("Ek inceleme envanteri");
+                if(report==null){
+                    dialog.setMessage("Geçersiz inceleme envanteri. Yalnızca adres ve kod içermeyen v1 dosyası kabul edilir. Kayıtlar değiştirilmedi.")
+                        .setPositiveButton("Tamam",(d,w)->showCatalogFileMenu()).show();
+                }else{
+                    dialog.setMessage(report).setNegativeButton("Kapat",(d,w)->showCatalogFileMenu())
+                        .setPositiveButton("Raporu kaydet",(d,w)->{
+                            boolean ok=reviewInventoryPrefs().edit().putString("report",report).commit();
+                            Toast.makeText(this,ok?"Yalnızca özet rapor kaydedildi.":"Rapor kaydedilemedi.",Toast.LENGTH_LONG).show();
+                            showCatalogFileMenu();
+                        }).show();
+                }
+            });
+        },"ReviewInventory").start();
+    }
+    private String summarizeReviewInventory(String raw)throws Exception{
+        JSONObject root=new JSONObject(raw);
+        if(root.length()!=7||!"dilekci.catalog.review_inventory.v1".equals(root.optString("schema"))
+            ||!"shared_review".equals(root.optString("application"))||!"metadata_only".equals(root.optString("purpose"))
+            ||!Boolean.FALSE.equals(root.opt("rights_verified"))||!Boolean.FALSE.equals(root.opt("content_verified")))throw new IOException("Biçim");
+        JSONArray rows=root.getJSONArray("entries");
+        if(rows.length()>250||!(root.opt("entry_count") instanceof Number)||root.getDouble("entry_count")!=rows.length())throw new IOException("Sayı");
+        int plugins=0,addons=0,repos=0,duplicates=0;
+        HashSet<String> names=new HashSet<>();
+        for(int i=0;i<rows.length();i++){
+            JSONObject row=rows.getJSONObject(i);
+            if(row.length()!=7||!"review_only".equals(row.optString("state"))
+                ||!Boolean.FALSE.equals(row.opt("rights_verified"))||!Boolean.FALSE.equals(row.opt("content_verified")))throw new IOException("Kayıt");
+            if(!(row.opt("name") instanceof String)||!(row.opt("category") instanceof String))throw new IOException("Etiket");
+            String name=row.getString("name").trim(),category=row.getString("category").trim();
+            if(name.isEmpty()||name.length()>100||category.length()>100||name.contains("://")||category.contains("://"))throw new IOException("Etiket");
+            String platform=row.getString("platform"),kind=row.getString("kind");
+            if("nuvio".equals(platform)&&"plugin".equals(kind))plugins++;
+            else if("nuvio".equals(platform)&&"addon".equals(kind))addons++;
+            else if("cloudstream".equals(platform)&&"repository".equals(kind))repos++;
+            else throw new IOException("Tür");
+            if(!names.add(name.toLowerCase(Locale.ROOT)))duplicates++;
+        }
+        return "Toplam inceleme kaydı: "+rows.length()+"\nNuvio Plugin: "+plugins+"\nNuvio Addon: "+addons
+            +"\nCloudStream depo: "+repos+"\nTekrarlanan ad: "+duplicates
+            +"\n\nYalnızca özet envanter. Yayın izni, içerik uygunluğu veya oynatma doğrulanmadı. Hiçbir kaynak etkinleştirilmedi; kanal kayıtları değiştirilmedi.";
+    }
+
     private LinkedHashMap<String,String> scannerInventoryFamilies(){
         LinkedHashMap<String,String> families=new LinkedHashMap<>();
         for(String name:Arrays.asList("IPTV-ORG","Broadcast Atlas","Nexonic IPTV","FreecastHub"))families.put(name,"ALL");
