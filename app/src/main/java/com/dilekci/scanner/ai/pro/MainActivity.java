@@ -362,7 +362,7 @@ public class MainActivity extends Activity {
     }
     private void exportLastScan(){
         if(ScanService.running||preparingScan){Toast.makeText(this,"Önce taramayı durdurun.",Toast.LENGTH_LONG).show();return;}
-        String[] modes={"Son tarama listesi (tam liste)","Son tarama: tamamlanan kanallar","Son tarama: başarılı kanallar","Son tarama: sistem hatalı kanallar","Kayıtlı listelerden seç","Mevcut seçilen listeler","Tüm kayıtlı listeler"};
+        String[] modes={"Son tarama listesi (tam liste)","Son tarama: tamamlanan kanallar","Son tarama: sıkı testi geçen kanallar","Son tarama: sistem hatalı kanallar","Kayıtlı listelerden seç","Mevcut seçilen listeler","Tüm kayıtlı listeler"};
         new android.app.AlertDialog.Builder(this).setTitle("M3U DIŞA AKTAR — Liste seçimi")
             .setItems(modes,(d,i)->{
                 if(i==4){chooseExportFolders();return;}
@@ -435,11 +435,11 @@ public class MainActivity extends Activity {
                     while(c.moveToNext()){
                         String outcome=c.getString(3),url=c.getString(1),name=c.getString(2);
                         if(!validStream(url))continue;
-                        if(mode==1||(mode==2&&"ok".equals(outcome)&&c.getInt(5)>=720)||(mode==3&&"system_deferred".equals(outcome)))channels.putIfAbsent(url,name);
+                        if(mode==1||(mode==2&&"strict_ok".equals(outcome)&&c.getInt(5)>=720&&c.getInt(4)>0)||(mode==3&&"system_deferred".equals(outcome)))channels.putIfAbsent(url,name);
                     }
                 }
             }catch(Exception e){failure="Liste okunamadı. Mevcut kayıtlar değiştirilmedi.";}
-            final String error=failure;runOnUiThread(()->{preparingScan=false;if(isDestroyed()||isFinishing())return;if(error!=null){Toast.makeText(this,error,Toast.LENGTH_LONG).show();return;}confirmExport(channels,title,mode==0?"SON_TARAMA":mode==1?"TAMAMLANAN":mode==2?"BASARILI_TEST":"SISTEM_HATASI");});
+            final String error=failure;runOnUiThread(()->{preparingScan=false;if(isDestroyed()||isFinishing())return;if(error!=null){Toast.makeText(this,error,Toast.LENGTH_LONG).show();return;}confirmExport(channels,title,mode==0?"SON_TARAMA":mode==1?"TAMAMLANAN":mode==2?"BASARILI_SIKI_TEST":"SISTEM_HATASI");});
         }).start();
     }
     private void confirmExport(LinkedHashMap<String,String> channels,String title,String tag){
@@ -979,28 +979,31 @@ public class MainActivity extends Activity {
         try(ScanStore store=new ScanStore(this);
             android.database.Cursor c=store.getReadableDatabase().rawQuery(
                 "SELECT j.total,j.done,j.exported,COUNT(q.id),"+
-                "COALESCE(SUM(CASE WHEN q.result='ok' AND q.height>=720 THEN 1 ELSE 0 END),0),"+
+                "COALESCE(SUM(CASE WHEN q.result='strict_ok' AND q.height>=720 AND q.width>0 THEN 1 ELSE 0 END),0),"+
                 "COALESCE(SUM(CASE WHEN q.result='low' OR (q.result='ok' AND COALESCE(q.height,0)<720) THEN 1 ELSE 0 END),0),"+
                 "COALESCE(SUM(CASE WHEN q.result='error' THEN 1 ELSE 0 END),0),"+
                 "COALESCE(SUM(CASE WHEN q.result='stalled' THEN 1 ELSE 0 END),0),"+
                 "COALESCE(SUM(CASE WHEN q.result='timeout' THEN 1 ELSE 0 END),0),"+
-                "COALESCE(SUM(CASE WHEN q.result='system_deferred' THEN 1 ELSE 0 END),0) "+
+                "COALESCE(SUM(CASE WHEN q.result='system_deferred' THEN 1 ELSE 0 END),0),"+
+                "COALESCE(SUM(CASE WHEN q.result='ok' AND q.height>=720 THEN 1 ELSE 0 END),0),"+
+                "COALESCE(SUM(CASE WHEN q.result='unverified' OR (q.result='strict_ok' AND (COALESCE(q.height,0)<720 OR COALESCE(q.width,0)<=0)) THEN 1 ELSE 0 END),0) "+
                 "FROM job j LEFT JOIN queue q ON q.result IS NOT NULL WHERE j.id=1 GROUP BY j.id",null)){
             if(!c.moveToFirst())return null;
             int total=c.getInt(0),done=c.getInt(1),exported=c.getInt(2),recorded=c.getInt(3);
             int passed=c.getInt(4),low=c.getInt(5),errors=c.getInt(6),stalled=c.getInt(7),timeout=c.getInt(8),system=c.getInt(9);
-            int other=Math.max(0,recorded-passed-low-errors-stalled-timeout-system);
-            String state=done>=total?(exported!=0?"Tamamlandı / M3U kaydedildi":"Tamamlandı / M3U kaydı bekliyor"):(ScanService.running?"Tarama sürüyor":"Durduruldu / devam edilebilir");
+            int legacy=c.getInt(10),unverified=c.getInt(11);
+            int other=Math.max(0,recorded-passed-low-errors-stalled-timeout-system-legacy-unverified);
+            String state=done>=total?(exported!=0?"Tamamlandı / dışa aktarma noktası işlendi":"Tamamlandı / M3U kaydı bekliyor"):(ScanService.running?"Tarama sürüyor":"Durduruldu / devam edilebilir");
             return "DİLEKÇİ IPTV SCANNER AI PRO — TARAMA RAPORU\n"+
                 new java.text.SimpleDateFormat("dd.MM.yyyy HH:mm:ss",Locale.ROOT).format(new Date())+"\n"+
                 "Durum: "+state+"\n\n"+
                 "Toplam kanal : "+total+"\nTaranan : "+done+"\nKalan : "+Math.max(0,total-done)+
                 "\nİlerleme : %"+(total>0?Math.min(100,100L*done/total):0)+"\n\n"+
-                "Kaliteyi geçen (ham) : "+passed+"\nDüşük kalite : "+low+"\nAçılmayan / hata : "+errors+
+                "Sıkı testi geçen (ham) : "+passed+"\nEski test başarılı : "+legacy+"\nGörüntü doğrulanamadı : "+unverified+"\nDüşük kalite : "+low+"\nAçılmayan / hata : "+errors+
                 "\nTakılan : "+stalled+"\nZaman aşımı : "+timeout+"\nSistem hatası : "+system+"\nDiğer : "+other+
                 "\n\nSQLite kayıt sayısı : "+recorded+
                 (recorded==done?"\nSayaç tutarlılığı : Uyumlu":"\nSayaç tutarlılığı : Kontrol gerekli")+
-                "\n\nNot: Sayılar SQLite ham sonuçlarıdır. Tekrar ayıklaması sonrası M3U sayısı farklı olabilir.";
+                "\n\nNot: Eski başarılı kayıtlar sıkı teste dahil değildir. Görüntü doğrulaması olmayan kayıtlar yeni başarı listesine alınmaz. Ham sayılar tekrar ayıklaması sonrası M3U sayısından farklı olabilir.";
         }catch(Exception e){throw new IllegalStateException("SQLite raporu okunamadı",e);}
     }
     private File saveScanReport(String report)throws IOException{
