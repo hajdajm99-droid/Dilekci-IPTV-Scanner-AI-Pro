@@ -7,6 +7,8 @@ import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.*;
 import android.view.Surface;
+import android.view.PixelCopy;
+import android.graphics.Bitmap;
 
 public class PlayerService extends Service {
 
@@ -28,6 +30,12 @@ public class PlayerService extends Service {
     private boolean active;
     private boolean restartPending;
     private long playDeadline;
+    private boolean frameRendered, buffering, windowStarted;
+    private long stableSince, lastVisualChange;
+    private int startPosition, lastPosition, frameCount, surfaceVersion;
+    private int[] lastPixels;
+    private static final long STABLE_MS = 60000L;
+    private static final int PIXEL_COUNT = 24 * 16;
     private String errorDetail = "";
     private final Object timerTag = new Object();
 
@@ -120,6 +128,17 @@ public class PlayerService extends Service {
 
     private void changePreview(Bundle data) {
         Surface old = preview;
+        surfaceVersion++;
+        if (active && windowStarted) {
+            // A detached or replaced preview cannot prove continuous rendering.
+            try {
+                data.setClassLoader(Surface.class.getClassLoader());
+                Surface incoming = data.getParcelable("surface");
+                if (incoming != null && incoming != old) incoming.release();
+            } catch (Exception ignored) {}
+            finish(generation, "unverified", 0, 0);
+            return;
+        }
 
         try {
             data.setClassLoader(
@@ -156,7 +175,12 @@ public class PlayerService extends Service {
 
         active = true;
         errorDetail = "";
-        arm(65000);
+        frameRendered = buffering = windowStarted = false;
+        stableSince = lastVisualChange = 0L;
+        startPosition = lastPosition = frameCount = 0;
+        lastPixels = null;
+        surfaceVersion++;
+        arm(105000);
         playDeadline = deadline;
 
         try {
@@ -181,6 +205,17 @@ public class PlayerService extends Service {
                 player.setSurface(preview);
             }
 
+            player.setOnInfoListener((p, what, extra) -> {
+                if (!active || g != generation || p != player) return false;
+                if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) frameRendered = true;
+                if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START) {
+                    buffering = true;
+                    if (windowStarted) finish(g, "stalled", 0, 0);
+                }
+                if (what == MediaPlayer.MEDIA_INFO_BUFFERING_END) buffering = false;
+                return false;
+            });
+
             player.setOnErrorListener((p, w, e) -> {
                 if (!active || g != generation || p != player) return true;
                 errorDetail = (w == MediaPlayer.MEDIA_ERROR_SERVER_DIED ? "SYSTEM: " : "") + "MediaPlayer what=" + w + " extra=" + e;
@@ -188,15 +223,14 @@ public class PlayerService extends Service {
                 return true;
             });
 
-            player.setOnCompletionListener(p ->
-                finish(g, "error", 0, 0));
+            player.setOnCompletionListener(p -> { if (p == player) finish(g, "error", 0, 0); });
 
             player.setOnPreparedListener(p -> {
                 if (!active || g != generation || p != player) return;
 
                 try {
                     p.start();
-                    sample(g, 0, -1, 0);
+                    sample(g);
 
                 } catch (Exception e) {
                     errorDetail = (e instanceof IllegalStateException ? "SYSTEM: " : "") + e.getClass().getSimpleName();
@@ -207,8 +241,8 @@ public class PlayerService extends Service {
             player.prepareAsync();
 
             handler.postAtTime(() ->
-                finish(g, "timeout", 0, 0), timerTag,
-                SystemClock.uptimeMillis() + 60000);
+                finish(g, frameRendered ? "unverified" : "timeout", 0, 0), timerTag,
+                SystemClock.uptimeMillis() + 95000);
 
         } catch (Exception e) {
             errorDetail = (e instanceof IllegalStateException ? "SYSTEM: " : "") + e.getClass().getSimpleName();
@@ -216,62 +250,102 @@ public class PlayerService extends Service {
         }
     }
 
-    private void sample(
-            int g,
-            int count,
-            int last,
-            int misses) {
-
+    private void sample(int g) {
         handler.postAtTime(() -> {
-
-            if (!active ||
-                g != generation ||
-                player == null) return;
-
+            if (!active || g != generation || player == null) return;
             try {
                 int pos = player.getCurrentPosition();
-
-                boolean moving =
-                    player.isPlaying() &&
-                    (last < 0 || pos > last);
-
-                int bad = moving ? 0 : misses + 1;
-
-                if (bad >= 3) {
-                    finish(g, "stalled", 0, 0);
+                int width = player.getVideoWidth(), height = player.getVideoHeight();
+                if (!frameRendered || buffering || !player.isPlaying()) {
+                    if (windowStarted) finish(g, "stalled", width, height);
+                    else sample(g);
                     return;
                 }
-
-                int height = player.getVideoHeight();
-                int width = player.getVideoWidth();
-
-                if (count >= 3 &&
-                    height > 0 &&
-                    height < 720) {
-
+                if (height > 0 && height < 720) {
                     finish(g, "low", width, height);
                     return;
                 }
-
-                if (count >= 14 &&
-                    moving &&
-                    height >= 720) {
-
-                    finish(g, "ok", width, height);
+                if (height < 720 || width <= 0) {
+                    if (windowStarted) finish(g, "unverified", width, height);
+                    else sample(g);
                     return;
                 }
-
-                sample(
-                    g,
-                    moving ? count + 1 : 0,
-                    pos,
-                    bad);
-
+                if (Build.VERSION.SDK_INT < 24 || preview == null || !preview.isValid()) {
+                    finish(g, "unverified", width, height);
+                    return;
+                }
+                if (windowStarted && pos <= lastPosition) {
+                    finish(g, "stalled", width, height);
+                    return;
+                }
+                final Bitmap frame = Bitmap.createBitmap(24, 16, Bitmap.Config.ARGB_8888);
+                final int version = surfaceVersion;
+                try {
+                    PixelCopy.request(preview, frame, result -> {
+                        try {
+                            if (!active || g != generation) return;
+                            if (version != surfaceVersion) { sample(g); return; }
+                            if (result != PixelCopy.SUCCESS) {
+                                finish(g, "unverified", width, height);
+                                return;
+                            }
+                            int[] pixels = new int[PIXEL_COUNT];
+                            frame.getPixels(pixels, 0, 24, 0, 0, 24, 16);
+                            int bright = 0, changed = 0;
+                            for (int i = 0; i < pixels.length; i++) {
+                                int c = pixels[i];
+                                int r = (c >> 16) & 255, gr = (c >> 8) & 255, bl = c & 255;
+                                if (Math.max(r, Math.max(gr, bl)) > 24) bright++;
+                                if (lastPixels != null) {
+                                    int old = lastPixels[i];
+                                    if (Math.abs(r - ((old >> 16) & 255))
+                                            + Math.abs(gr - ((old >> 8) & 255))
+                                            + Math.abs(bl - (old & 255)) > 30) changed++;
+                                }
+                            }
+                            if (bright < PIXEL_COUNT / 20) {
+                                finish(g, "unverified", width, height);
+                                return;
+                            }
+                            long now = SystemClock.elapsedRealtime();
+                            if (!windowStarted) {
+                                windowStarted = true;
+                                stableSince = lastVisualChange = now;
+                                startPosition = pos;
+                            } else if (changed >= PIXEL_COUNT / 25) {
+                                lastVisualChange = now;
+                            }
+                            if (now - lastVisualChange >= 6000L) {
+                                finish(g, "unverified", width, height);
+                                return;
+                            }
+                            frameCount++;
+                            lastPixels = pixels;
+                            lastPosition = pos;
+                            long elapsed = now - stableSince;
+                            if (elapsed >= STABLE_MS && frameCount >= 25) {
+                                if ((long)pos - startPosition < elapsed * 8 / 10) {
+                                    finish(g, "stalled", width, height);
+                                } else {
+                                    finish(g, "strict_ok", width, height);
+                                }
+                                return;
+                            }
+                            sample(g);
+                        } catch (RuntimeException ex) {
+                            if (active && g == generation) finish(g, "unverified", width, height);
+                        } finally {
+                            frame.recycle();
+                        }
+                    }, handler);
+                } catch (RuntimeException ex) {
+                    frame.recycle();
+                    finish(g, "unverified", width, height);
+                }
             } catch (Exception e) {
                 errorDetail = (e instanceof IllegalStateException ? "SYSTEM: " : "") + e.getClass().getSimpleName();
                 finish(g, "error", 0, 0);
             }
-
         }, timerTag, SystemClock.uptimeMillis() + 2000);
     }
 
@@ -329,6 +403,7 @@ public class PlayerService extends Service {
         active = false;
         generation++;
         handler.removeCallbacksAndMessages(timerTag);
+        lastPixels = null;
 
         MediaPlayer old = player;
         player = null;
