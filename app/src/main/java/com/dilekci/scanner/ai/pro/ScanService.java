@@ -77,7 +77,8 @@ public class ScanService extends Service {
         lastDetail=data.getString("detail", "");
         if(result.startsWith("SYSTEM") || lastDetail.startsWith("SYSTEM:")){recover("Sistem hatası; kanal yeniden denenecek");return true;}
         if("error".equals(result)) consecutiveErrors++; else consecutiveErrors=0;
-        if("ok".equals(result)) checkingRecovery=false;
+        if("strict_ok".equals(result) && data.getInt("height")>=720 && data.getInt("width")>0) checkingRecovery=false;
+        if("strict_ok".equals(result) && (data.getInt("height")<720 || data.getInt("width")<=0))result="unverified";
         finish(result,data.getInt("width"),data.getInt("height"));return true;
     }
     private ScanStore store;
@@ -86,7 +87,7 @@ public class ScanService extends Service {
     private final LinkedHashMap<String,String> passed=new LinkedHashMap<>();
     private final Map<String,String> bestUrl=new HashMap<>();
     private final Map<String,Long> bestQuality=new HashMap<>();
-    private int duplicates, systemDeferred;
+    private int duplicates, systemDeferred, legacyPassed, unverified;
     // Same channel identity rules; compile patterns once instead of once per result.
     private static final java.util.regex.Pattern CHANNEL_SPACE=java.util.regex.Pattern.compile("\\s+");
     private static final java.util.regex.Pattern CHANNEL_QUALITY=java.util.regex.Pattern.compile("(?:[ _-]+(?:uhd|fhd|hd|sd|4k|2160p|1080p|720p|480p))+$");
@@ -98,7 +99,7 @@ public class ScanService extends Service {
     private int total;
     private String currentUrl, currentName;
     private int index, token, failed, lowQuality, stalled, timedOut, saveErrors;
-    private String counters(){return " | Başarılı: "+passed.size()+" | Hata: "+failed+" | Tekrarlanan: "+duplicates+" | Düşük kalite: "+lowQuality+" | Takılan: "+stalled+" | Zaman aşımı: "+timedOut+" | Sistem hatası: "+systemDeferred+" | Kayıt hatası: "+saveErrors+" | Kurtarma: "+recoveries+(lastDetail.isEmpty()?"":" | Oynatıcı: "+lastDetail)+(lastSaveError.isEmpty()?"":" | Kayıt: "+lastSaveError);}
+    private String counters(){return " | Sıkı test başarılı: "+passed.size()+" | Eski test: "+legacyPassed+" | Doğrulanamadı: "+unverified+" | Hata: "+failed+" | Tekrarlanan: "+duplicates+" | Düşük kalite: "+lowQuality+" | Takılan: "+stalled+" | Zaman aşımı: "+timedOut+" | Sistem hatası: "+systemDeferred+" | Kayıt hatası: "+saveErrors+" | Kurtarma: "+recoveries+(lastDetail.isEmpty()?"":" | Oynatıcı: "+lastDetail)+(lastSaveError.isEmpty()?"":" | Kayıt: "+lastSaveError);}
     private Uri exportUri;
     private String exportName;
     private boolean exportPublished, exportRecreated;
@@ -132,7 +133,7 @@ public class ScanService extends Service {
     private void begin(){
         if(destroyed||!running)return;
         token++;disconnect();inFlight=false;recoveries=connectionFailures=consecutiveErrors=0;checkingRecovery=false;lastDetail=lastSaveError="";
-        closeStore();passed.clear();bestUrl.clear();bestQuality.clear();retryCount=dirtyCount=systemRetries=0;currentUrl=currentName=null;dirty=false;lastSavedAt=SystemClock.elapsedRealtime();nextExportAttemptAt=0;exportFailureStreak=0;index=0;duplicates=systemDeferred=0;failed=lowQuality=stalled=timedOut=saveErrors=0;exportUri=null;exportPublished=false;exportRecreated=false;exportName="DILEKCI_BASARILI_"+System.currentTimeMillis()+".m3u";
+        closeStore();passed.clear();bestUrl.clear();bestQuality.clear();retryCount=dirtyCount=systemRetries=0;currentUrl=currentName=null;dirty=false;lastSavedAt=SystemClock.elapsedRealtime();nextExportAttemptAt=0;exportFailureStreak=0;index=0;duplicates=systemDeferred=legacyPassed=unverified=0;failed=lowQuality=stalled=timedOut=saveErrors=0;exportUri=null;exportPublished=false;exportRecreated=false;exportName="DILEKCI_BASARILI_SIKI_"+System.currentTimeMillis()+".m3u";
         try {
             store=new ScanStore(this);
             if(!store.hasPending()) store.replaceQueue(new File(getFilesDir(),"scan_queue.m3u"));
@@ -166,14 +167,11 @@ public class ScanService extends Service {
         update("Test: "+currentName+" | "+(index+1)+"/"+total+counters());
         Message m=Message.obtain(null,PlayerService.PLAY);m.arg1=t;m.replyTo=replies;
         Bundle b=new Bundle();b.putString("url",currentUrl);Surface p=surface;b.putParcelable("surface",p!=null&&p.isValid()?p:null);m.setData(b);
-        handler.removeCallbacks(deadline);handler.postDelayed(deadline,85000);
+        handler.removeCallbacks(deadline);handler.postDelayed(deadline,120000);
         try{remote.send(m);}catch(Exception e){recover("Oynatıcı bağlantısı kesildi");}
     }
     private void finish(String result,int width,int height){
         handler.removeCallbacks(deadline);inFlight=false;token++;
-        if(("error".equals(result)||"timeout".equals(result)||"stalled".equals(result)) && retryCount++==0){
-            handler.postDelayed(this::playCurrent,1000);return;
-        }
         try{store.complete(currentId,result,width,height);}catch(Exception e){end("SQLite kayıt hatası; kanal beklemede."+counters());return;}
         recordResult(result,width,height,currentUrl,currentName);
         maybeFlushResults();
@@ -183,7 +181,9 @@ public class ScanService extends Service {
     }
     private void recordResult(String result,int width,int height,String u,String name){
         if("system_deferred".equals(result)){systemDeferred++;return;}
-        if("ok".equals(result)&&height>=720){
+        if("ok".equals(result)&&height>=720){legacyPassed++;return;}
+        if("unverified".equals(result)){unverified++;failed++;return;}
+        if("strict_ok".equals(result)&&height>=720&&width>0){
             String key=channelKey(name,u);long quality=(long)height*100000L+width;
             String previous=bestUrl.get(key);
             if(previous!=null){duplicates++;failed++;}
@@ -207,14 +207,14 @@ public class ScanService extends Service {
         if(dirtyCount>=batch||now-lastSavedAt>=interval)flushResults(false);
     }
     private void completeJob(){
-        dirty=true;
+        dirty=!passed.isEmpty();
         flushResults(true);
         if(dirty){
             end("Tarama tamamlandı: "+index+"/"+total+" | M3U kaydı bekliyor."+counters(),false);
             return;
         }
         try{store.markExported();}catch(Exception e){end("SQLite dışa aktarma işareti kaydedilemedi."+counters(),false);return;}
-        end("Bitti: "+index+"/"+total+counters(),false);
+        end("Bitti: "+index+"/"+total+(passed.isEmpty()?" | Sıkı test geçen kayıt yok; M3U oluşturulmadı.":"")+counters(),false);
     }
     private void flushResults(boolean force){
         if(!dirty)return;
@@ -234,9 +234,12 @@ public class ScanService extends Service {
             try{saveToDownloads();}
             catch(FileNotFoundException e){
                 // If a previously visible export vanished, recover once without deleting any files.
-                if(!exportPublished||exportRecreated)throw e;
+                if(exportRecreated||exportUri==null)throw e;
+                if(!exportPublished){
+                    try {getContentResolver().delete(exportUri,null,null);}catch(Exception ignored){}
+                }
                 exportRecreated=true;exportPublished=false;exportUri=null;
-                exportName="DILEKCI_BASARILI_KURTARMA_"+System.currentTimeMillis()+".m3u";
+                exportName="DILEKCI_BASARILI_SIKI_KURTARMA_"+System.currentTimeMillis()+".m3u";
                 saveToDownloads();
             }
         }else{
