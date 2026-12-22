@@ -237,6 +237,11 @@ public class MainActivity extends Activity {
             if(result==RESULT_OK&&data!=null&&data.getData()!=null)inspectReviewInventory(data.getData());
             return;
         }
+        if(request==65){
+            if(result==RESULT_OK&&data!=null&&data.getData()!=null)publishReviewSummary(data.getData(),true,data.getFlags());
+            else showCatalogFileMenu();
+            return;
+        }
         if(request!=61 || result!=RESULT_OK || data==null) return;
         LinkedHashSet<Uri> uris=new LinkedHashSet<>();
         if(data.getData()!=null)uris.add(data.getData());
@@ -1443,11 +1448,13 @@ public class MainActivity extends Activity {
         return getSharedPreferences("worldtv_inventory_report_v1",MODE_PRIVATE);
     }
     private void showCatalogFileMenu(){
-        String[] options={"İzinli JSON kaynak kataloğu yükle","World TV envanterini karşılaştır","Son kayıtlı karşılaştırma","Scanner envanterini dışa aktar","Ek inceleme envanterini oku","Son ek envanter raporu"};
+        String[] options={"İzinli JSON kaynak kataloğu yükle","World TV envanterini karşılaştır","Son kayıtlı karşılaştırma","Scanner envanterini dışa aktar","Ek inceleme envanterini oku","Son ek envanter raporu","Ortak özet dosyası oluştur","Ortak özet bağlantısını kaldır"};
         new android.app.AlertDialog.Builder(this).setTitle("Katalog dosyası")
             .setItems(options,(d,i)->{
                 if(i==3){showScannerInventoryExport();return;}
                 if(i==5){showSavedReviewInventory();return;}
+                if(i==6){createSharedReviewDocument();return;}
+                if(i==7){disconnectSharedReviewDocument();return;}
                 if(i==2){
                     String saved=worldCatalogInventoryPrefs().getString("report","");
                     new android.app.AlertDialog.Builder(this).setTitle("Kayıtlı karşılaştırma")
@@ -1497,7 +1504,9 @@ public class MainActivity extends Activity {
                         .setPositiveButton("Raporu kaydet",(d,w)->{
                             boolean ok=reviewInventoryPrefs().edit().putString("report",report).commit();
                             Toast.makeText(this,ok?"Yalnızca özet rapor kaydedildi.":"Rapor kaydedilemedi.",Toast.LENGTH_LONG).show();
-                            showCatalogFileMenu();
+                            if(ok&&!reviewInventoryPrefs().getString("shared_summary_uri","").isEmpty()){
+                                publishReviewSummary(Uri.parse(reviewInventoryPrefs().getString("shared_summary_uri","")),false,0);
+                            }else showCatalogFileMenu();
                         }).show();
                 }
             });
@@ -1529,6 +1538,115 @@ public class MainActivity extends Activity {
         return "Toplam inceleme kaydı: "+rows.length()+"\nNuvio Plugin: "+plugins+"\nNuvio Addon: "+addons
             +"\nCloudStream depo: "+repos+"\nTekrarlanan ad: "+duplicates
             +"\n\nYalnızca özet envanter. Yayın izni, içerik uygunluğu veya oynatma doğrulanmadı. Hiçbir kaynak etkinleştirilmedi; kanal kayıtları değiştirilmedi.";
+    }
+
+    // Same-device SAF summary document. Only numeric aggregate values leave this app.
+    private boolean publishingReviewSummary=false;
+    private JSONObject makeSharedReviewSummary(String report)throws Exception{
+        String[] lines=report.split("\n",6);
+        if(lines.length!=6)throw new IOException("Özet");
+        String[] labels={"Toplam inceleme kaydı: ","Nuvio Plugin: ","Nuvio Addon: ","CloudStream depo: ","Tekrarlanan ad: "};
+        int[] values=new int[5];
+        for(int i=0;i<5;i++){
+            if(!lines[i].startsWith(labels[i]))throw new IOException("Özet");
+            String digits=lines[i].substring(labels[i].length());
+            if(!digits.matches("[0-9]{1,3}"))throw new IOException("Sayı");
+            values[i]=Integer.parseInt(digits);
+        }
+        if(values[0]>250||values[1]+values[2]+values[3]!=values[0]||values[4]>values[0])throw new IOException("Sayı");
+        return new JSONObject().put("schema","dilekci.review.summary.v1").put("total",values[0])
+            .put("plugins",values[1]).put("addons",values[2]).put("repositories",values[3])
+            .put("duplicates",values[4]).put("rights_verified",false).put("content_verified",false);
+    }
+    private void validateSharedReviewSummary(JSONObject obj)throws Exception{
+        if(obj.length()!=8||!"dilekci.review.summary.v1".equals(obj.optString("schema"))
+            ||!Boolean.FALSE.equals(obj.opt("rights_verified"))||!Boolean.FALSE.equals(obj.opt("content_verified")))throw new IOException("Biçim");
+        String[] keys={"total","plugins","addons","repositories","duplicates"};
+        int[] n=new int[5];
+        for(int i=0;i<5;i++){
+            Object value=obj.opt(keys[i]);
+            if(!(value instanceof Number))throw new IOException("Sayı");
+            double d=((Number)value).doubleValue();
+            if(d<0||d>250||d!=Math.floor(d))throw new IOException("Sayı");
+            n[i]=(int)d;
+        }
+        if(n[1]+n[2]+n[3]!=n[0]||n[4]>n[0])throw new IOException("Sayı");
+    }
+    private void createSharedReviewDocument(){
+        if(publishingReviewSummary)return;
+        try{
+            makeSharedReviewSummary(reviewInventoryPrefs().getString("report",""));
+            Intent pick=new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            pick.addCategory(Intent.CATEGORY_OPENABLE);pick.setType("application/json");
+            pick.putExtra(Intent.EXTRA_TITLE,"Dilekci_Ortak_Inceleme_Ozeti.json");
+            pick.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            startActivityForResult(pick,65);
+        }catch(Exception e){Toast.makeText(this,"Önce geçerli bir inceleme raporu kaydedin veya dosya seçiciyi kontrol edin.",Toast.LENGTH_LONG).show();showCatalogFileMenu();}
+    }
+    private void disconnectSharedReviewDocument(){
+        if(publishingReviewSummary)return;
+        new android.app.AlertDialog.Builder(this).setTitle("Ortak özet bağlantısı")
+            .setMessage("Bağlantı kaldırılacak. Ortak dosya ve yerel kayıtlar silinmeyecek.")
+            .setNegativeButton("İptal",(d,w)->showCatalogFileMenu())
+            .setPositiveButton("Bağlantıyı kaldır",(d,w)->{
+                String old=reviewInventoryPrefs().getString("shared_summary_uri","");
+                if(reviewInventoryPrefs().edit().remove("shared_summary_uri").commit()&&!old.isEmpty()){
+                    try{getContentResolver().releasePersistableUriPermission(Uri.parse(old),Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION);}catch(Exception ignored){}
+                }
+                showCatalogFileMenu();
+            }).show();
+    }
+    private void publishReviewSummary(Uri uri,boolean create,int flags){
+        if(publishingReviewSummary)return;
+        publishingReviewSummary=true;
+        final String report=reviewInventoryPrefs().getString("report","");
+        final String old=reviewInventoryPrefs().getString("shared_summary_uri","");
+        new Thread(()->{
+            boolean ok=false,acquired=false;
+            final int access=Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+            try{
+                JSONObject obj=makeSharedReviewSummary(report);
+                validateSharedReviewSummary(obj);
+                if(!"content".equals(uri.getScheme()))throw new IOException("Dosya");
+                if(create){
+                    if((flags&access)!=access)throw new IOException("İzin");
+                    getContentResolver().takePersistableUriPermission(uri,access);
+                    acquired=true;
+                }else{
+                    // Never overwrite a document that is no longer our numeric summary.
+                    try(InputStream in=getContentResolver().openInputStream(uri)){
+                        if(in==null)throw new IOException("Dosya");
+                        validateSharedReviewSummary(new JSONObject(new String(bounded(in,4096),StandardCharsets.UTF_8)));
+                    }
+                }
+                try(OutputStream out=getContentResolver().openOutputStream(uri,"rwt")){
+                    if(out==null)throw new IOException("Dosya");
+                    out.write(obj.toString(2).getBytes(StandardCharsets.UTF_8));out.flush();
+                }
+                try(InputStream in=getContentResolver().openInputStream(uri)){
+                    if(in==null)throw new IOException("Dosya");
+                    JSONObject check=new JSONObject(new String(bounded(in,4096),StandardCharsets.UTF_8));
+                    validateSharedReviewSummary(check);
+                    for(String key:Arrays.asList("total","plugins","addons","repositories","duplicates"))
+                        if(obj.getInt(key)!=check.getInt(key))throw new IOException("Doğrulama");
+                }
+                if(create&&!reviewInventoryPrefs().edit().putString("shared_summary_uri",uri.toString()).commit())throw new IOException("Bağlantı");
+                ok=true;
+                if(create&&!old.isEmpty()&&!old.equals(uri.toString()))
+                    try{getContentResolver().releasePersistableUriPermission(Uri.parse(old),access);}catch(Exception ignored){}
+            }catch(Exception ignored){
+                if(create&&acquired&&!old.equals(uri.toString()))
+                    try{getContentResolver().releasePersistableUriPermission(uri,access);}catch(Exception ignored2){}
+            }
+            final boolean success=ok;
+            runOnUiThread(()->{
+                publishingReviewSummary=false;
+                if(isDestroyed()||isFinishing())return;
+                new android.app.AlertDialog.Builder(this).setTitle("Ortak inceleme özeti")
+                    .setMessage(success?"Ortak JSON özet dosyası güncellendi.\nYalnızca sayısal özet yazıldı. Sonraki rapor kaydında aynı dosya güncellenecek.":"Ortak dosya güncellenemedi. Yerel rapor korundu. Gerekirse yeni bir ortak dosya oluşturun.")
+                    .setPositiveButton("Tamam",(d,w)->showCatalogFileMenu()).show();
+            });
+        },"SharedReviewSummary").start();
     }
 
     private LinkedHashMap<String,String> scannerInventoryFamilies(){
