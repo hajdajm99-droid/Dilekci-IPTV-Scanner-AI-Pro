@@ -35,6 +35,10 @@
             android:process=":player"/>
 
         <activity
+            android:name=".ReviewSummaryShareActivity"
+            android:exported="true"/>
+
+        <activity
             android:name=".MainActivity"
             android:exported="true">
 
