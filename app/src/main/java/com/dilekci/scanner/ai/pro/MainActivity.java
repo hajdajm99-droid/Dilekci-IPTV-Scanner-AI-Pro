@@ -820,6 +820,54 @@ public class MainActivity extends Activity {
                 if(after!=null)after.run();
             }).show();
     }
+    // Select saved folders for the existing scan flow without changing stored lists.
+    private void showScanFolderPicker(Map<String,LinkedHashMap<String,String>> snapshot,Runnable after){
+        if(ScanService.running||preparingScan){Toast.makeText(this,"Önce mevcut taramayı durdurun.",Toast.LENGTH_SHORT).show();return;}
+        if(!storageOK||!sameFolderSnapshot(snapshot)){Toast.makeText(this,"Listeler değişti. Pencereyi yeniden açın.",Toast.LENGTH_LONG).show();return;}
+        ArrayList<String> ids=new ArrayList<>(snapshot.keySet());
+        if(ids.isEmpty())return;
+        String[] titles=new String[ids.size()];boolean[] checked=new boolean[ids.size()];
+        for(int i=0;i<ids.size();i++){String id=ids.get(i);titles[i]=id+" ("+snapshot.get(id).size()+" kanal)";checked[i]=selected.contains(id);}
+        android.app.AlertDialog picker=new android.app.AlertDialog.Builder(this)
+            .setTitle("Tarama için liste seç")
+            .setMultiChoiceItems(titles,checked,(d,which,isChecked)->checked[which]=isChecked)
+            .setNeutralButton("Tümünü seç",null)
+            .setNegativeButton("İptal",null)
+            .setPositiveButton("Taramaya gönder",null)
+            .create();
+        picker.setOnShowListener(d->{
+            Button all=picker.getButton(android.app.AlertDialog.BUTTON_NEUTRAL),send=picker.getButton(android.app.AlertDialog.BUTTON_POSITIVE);
+            Runnable update=()->{
+                int count=0;long channels=0;
+                for(int i=0;i<ids.size();i++)if(checked[i]){count++;channels+=snapshot.get(ids.get(i)).size();}
+                picker.setTitle(count+" liste | "+channels+" kanal (ham)");
+                all.setText(count==ids.size()?"Seçimi kaldır":"Tümünü seç");
+                send.setEnabled(count>0);
+            };
+            picker.getListView().setOnItemClickListener((parent,view,position,id)->{
+                checked[position]=picker.getListView().isItemChecked(position);update.run();
+            });
+            all.setOnClickListener(v->{
+                boolean everything=true;for(boolean value:checked)if(!value){everything=false;break;}
+                Arrays.fill(checked,!everything);
+                for(int i=0;i<checked.length;i++)picker.getListView().setItemChecked(i,checked[i]);
+                update.run();
+            });
+            send.setOnClickListener(v->{
+                if(ScanService.running||preparingScan||!storageOK||!sameFolderSnapshot(snapshot)){
+                    Toast.makeText(this,"Listeler değişti veya tarama başladı; seçim uygulanmadı.",Toast.LENGTH_LONG).show();return;
+                }
+                LinkedHashSet<String> next=new LinkedHashSet<>();
+                for(int i=0;i<ids.size();i++)if(checked[i])next.add(ids.get(i));
+                if(next.isEmpty())return;
+                selected.clear();selected.addAll(next);renderFolders();
+                result.append("\nTarama seçimi hazır. Kalite testini başlatın. Yarım kalan tarama varsa önce mevcut tarama devam eder.");
+                picker.dismiss();if(after!=null)after.run();
+            });
+            update.run();
+        });
+        picker.show();
+    }
     private void renderCountryBrowser(Map<String,LinkedHashMap<String,String>> groups,Map<String,ArrayList<String>> groupIds,Map<String,String> codes,Map<String,LinkedHashMap<String,String>> snapshot,String preferredLabel){
         if(groups.isEmpty()){new android.app.AlertDialog.Builder(this).setTitle("ÜLKELER VE KANALLAR").setMessage("Kayıtlı kanal yok.").setPositiveButton("Kapat",null).show();return;}
         ArrayList<String> labels=new ArrayList<>(groups.keySet()); ArrayList<String> rows=new ArrayList<>();
@@ -953,10 +1001,12 @@ public class MainActivity extends Activity {
                 .setPositiveButton("Uygula",(d,w)->{for(int i=0;i<ids.size();i++){if(checks[i])selected.add(ids.get(i));else selected.remove(ids.get(i));}renderFolders();adapter.notifyDataSetChanged();})
                 .show();
         });
-        android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this).setTitle("ÜLKELER VE KANALLAR").setView(body).setPositiveButton("Kapat",null).create();browser[0]=dialog;dialog.show();
+        android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this).setTitle("ÜLKELER VE KANALLAR").setView(body).setNeutralButton("Taramaya gönder",null).setPositiveButton("Kapat",null).create();browser[0]=dialog;dialog.show();
         if(dialog.getWindow()!=null)dialog.getWindow().setLayout((int)(getResources().getDisplayMetrics().widthPixels*.88f),(int)(getResources().getDisplayMetrics().heightPixels*.82f));
         Button close=dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE);close.setFocusable(true);close.setFocusableInTouchMode(true);close.setTextColor(Color.WHITE);
-        for(android.view.View view:new android.view.View[]{list,countryMode,countrySingle,countryMulti,scroll,singleDelete,multiDelete,close}){browserFocus(view,false);if(view instanceof Button)((Button)view).setTextColor(Color.WHITE);view.setOnFocusChangeListener((v,focused)->browserFocus(v,focused));}
+        Button scanPick=dialog.getButton(android.app.AlertDialog.BUTTON_NEUTRAL);scanPick.setFocusable(true);scanPick.setFocusableInTouchMode(true);
+        scanPick.setOnClickListener(v->showScanFolderPicker(snapshot,dialog::dismiss));
+        for(android.view.View view:new android.view.View[]{list,countryMode,countrySingle,countryMulti,scroll,singleDelete,multiDelete,scanPick,close}){browserFocus(view,false);if(view instanceof Button)((Button)view).setTextColor(Color.WHITE);view.setOnFocusChangeListener((v,focused)->browserFocus(v,focused));}
         list.setOnKeyListener((v,key,event)->{
             if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;
             if(key==android.view.KeyEvent.KEYCODE_DPAD_RIGHT){scroll.requestFocus();return true;}
@@ -964,12 +1014,13 @@ public class MainActivity extends Activity {
             return false;
         });
         countryMode.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_UP:case android.view.KeyEvent.KEYCODE_DPAD_LEFT:list.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:scroll.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:countrySingle.requestFocus();return true;default:return false;}});
-        countrySingle.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:case android.view.KeyEvent.KEYCODE_DPAD_UP:countryMode.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:countryMulti.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:close.requestFocus();return true;default:return false;}});
-        countryMulti.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:countrySingle.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_UP:countryMode.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:singleDelete.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:close.requestFocus();return true;default:return false;}});
+        countrySingle.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:case android.view.KeyEvent.KEYCODE_DPAD_UP:countryMode.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:countryMulti.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:scanPick.requestFocus();return true;default:return false;}});
+        countryMulti.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:countrySingle.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_UP:countryMode.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:singleDelete.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:scanPick.requestFocus();return true;default:return false;}});
         scroll.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:list.requestFocus();list.setSelection(current[0]);return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:singleDelete.requestFocus();return true;default:return false;}});
         singleDelete.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:case android.view.KeyEvent.KEYCODE_DPAD_UP:scroll.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:multiDelete.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:close.requestFocus();return true;default:return false;}});
         multiDelete.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:singleDelete.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_UP:scroll.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:case android.view.KeyEvent.KEYCODE_DPAD_DOWN:close.requestFocus();return true;default:return false;}});
-        close.setOnKeyListener((v,key,event)->{if(event.getAction()==android.view.KeyEvent.ACTION_DOWN&&key==android.view.KeyEvent.KEYCODE_DPAD_LEFT){multiDelete.requestFocus();return true;}return false;});
+        scanPick.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_UP:countrySingle.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_LEFT:multiDelete.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:case android.view.KeyEvent.KEYCODE_DPAD_DOWN:close.requestFocus();return true;default:return false;}});
+        close.setOnKeyListener((v,key,event)->{if(event.getAction()==android.view.KeyEvent.ACTION_DOWN&&key==android.view.KeyEvent.KEYCODE_DPAD_LEFT){scanPick.requestFocus();return true;}return false;});
         int initial=preferredLabel==null?0:labels.indexOf(preferredLabel);if(initial<0)initial=0;
         display.accept(initial);list.requestFocus();list.setSelection(initial);
     }
