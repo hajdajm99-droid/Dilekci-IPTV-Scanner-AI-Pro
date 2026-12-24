@@ -10,32 +10,63 @@ import android.database.sqlite.SQLiteStatement;
 /** Private, durable scan queue. All writes should run on the scan worker. */
 public final class ScanStore extends SQLiteOpenHelper {
     public ScanStore(Context context) {
-        super(context.getApplicationContext(), "scan_progress_v7.db", null, 2);
-        // Keep the same database and schema; WAL lets readers coexist with the scan writer.
+        super(context.getApplicationContext(), "scan_progress_v7.db", null, 3);
+        // Keep the existing database; version 3 adds only archive and batch receipts.
         setWriteAheadLoggingEnabled(true);
     }
     @Override public void onCreate(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE job (id INTEGER PRIMARY KEY, total INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0, exported INTEGER NOT NULL DEFAULT 0)");
         db.execSQL("CREATE TABLE queue (id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, name TEXT NOT NULL, result TEXT, width INTEGER, height INTEGER)");
         db.execSQL("CREATE INDEX queue_pending_idx ON queue(result, id)");
+        createHistory(db);
+    }
+    private void createHistory(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS job_history (id INTEGER PRIMARY KEY, total INTEGER NOT NULL, done INTEGER NOT NULL, exported INTEGER NOT NULL, archived_at INTEGER NOT NULL)");
+        db.execSQL("CREATE TABLE IF NOT EXISTS queue_history (job_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, url TEXT NOT NULL, name TEXT NOT NULL, result TEXT, width INTEGER, height INTEGER, PRIMARY KEY(job_id,channel_id))");
+        db.execSQL("CREATE TABLE IF NOT EXISTS batch_receipts (filename TEXT PRIMARY KEY)");
     }
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        if (oldVersion == 1 && newVersion == 2) {
-            db.execSQL("CREATE INDEX IF NOT EXISTS queue_pending_idx ON queue(result, id)");
-            return;
+        if (oldVersion < 1 || oldVersion > 3 || newVersion != 3)
+            throw new IllegalStateException("Unsupported scan database migration");
+        if (oldVersion == 1) db.execSQL("CREATE INDEX IF NOT EXISTS queue_pending_idx ON queue(result, id)");
+        if (oldVersion < 3) createHistory(db);
+    }
+    private boolean received(SQLiteDatabase db, java.io.File source) {
+        try (Cursor c=db.rawQuery("SELECT 1 FROM batch_receipts WHERE filename=?",new String[]{source.getName()})) {
+            return c.moveToFirst();
         }
-        throw new IllegalStateException("Unsupported scan database migration");
+    }
+    public boolean wasReceived(java.io.File source) {
+        return received(getReadableDatabase(),source);
+    }
+    private void receipt(SQLiteDatabase db, java.io.File source) {
+        ContentValues row=new ContentValues();row.put("filename",source.getName());
+        db.insertOrThrow("batch_receipts",null,row);
+    }
+    private void archiveCompleted(SQLiteDatabase db) throws java.io.IOException {
+        try (Cursor c=db.rawQuery("SELECT total,done,exported FROM job WHERE id=1",null)) {
+            if(!c.moveToFirst())return;
+            if(c.getInt(1)!=c.getInt(0)||c.getInt(2)!=1)
+                throw new java.io.IOException("Önce mevcut taramayı tamamlayın ve kaydedin.");
+            ContentValues row=new ContentValues();row.put("total",c.getInt(0));
+            row.put("done",c.getInt(1));row.put("exported",c.getInt(2));
+            row.put("archived_at",System.currentTimeMillis());
+            long archive=db.insertOrThrow("job_history",null,row);
+            db.execSQL("INSERT INTO queue_history(job_id,channel_id,url,name,result,width,height) SELECT ?,id,url,name,result,width,height FROM queue",new Object[]{archive});
+        }
     }
     public boolean hasPending() {
         try (Cursor c = getReadableDatabase().rawQuery("SELECT 1 FROM job WHERE exported=0 LIMIT 1", null)) {
             return c.moveToFirst();
         }
     }
-    /** Call only after explicit approval to replace an unfinished job. */
+    /** Start a fresh job only after the preceding one is durably closed. */
     public int replaceQueue(java.io.File source) throws java.io.IOException {
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransactionNonExclusive();
         try {
+            if(received(db,source)){db.setTransactionSuccessful();return 0;}
+            archiveCompleted(db);
             db.delete("queue", null, null);
             db.delete("job", null, null);
             int count = 0;
@@ -61,6 +92,7 @@ public final class ScanStore extends SQLiteOpenHelper {
             if (count == 0) throw new java.io.IOException("Geçerli kanal yok");
             ContentValues job = new ContentValues(); job.put("id", 1); job.put("total", count);
             db.insertOrThrow("job", null, job);
+            receipt(db,source);
             db.setTransactionSuccessful();
             return count;
         } finally { db.endTransaction(); }
@@ -70,9 +102,10 @@ public final class ScanStore extends SQLiteOpenHelper {
     public int appendQueue(java.io.File source) throws java.io.IOException {
         SQLiteDatabase db=getWritableDatabase();db.beginTransactionNonExclusive();
         try{
+            if(received(db,source)){db.setTransactionSuccessful();return 0;}
             int total;
-            try(Cursor cursor=db.rawQuery("SELECT total FROM job WHERE id=1 AND exported=0",null)){
-                if(!cursor.moveToFirst())throw new java.io.IOException("Aktif tarama yok");
+            try(Cursor cursor=db.rawQuery("SELECT total FROM job WHERE id=1 AND exported=0 AND done<total",null)){
+                if(!cursor.moveToFirst())return -1;
                 total=cursor.getInt(0);
             }
             int added=0;String name="Kanal";
@@ -90,6 +123,7 @@ public final class ScanStore extends SQLiteOpenHelper {
                 }
             }
             db.execSQL("UPDATE job SET total=total+? WHERE id=1",new Object[]{added});
+            receipt(db,source);
             db.setTransactionSuccessful();return added;
         }finally{db.endTransaction();}
     }
