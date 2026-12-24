@@ -168,7 +168,7 @@ public class MainActivity extends Activity {
         local.setOnClickListener(v -> { Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT); pick.setType("*/*"); pick.addCategory(Intent.CATEGORY_OPENABLE); pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true); startActivityForResult(pick,61); });
         Button scan=new Button(this); scan.setText("KALİTE TESTİNİ BAŞLAT"); addFixedButton(layout,scan);
         scan.setOnClickListener(v -> chooseScanMode());
-        Button stop=new Button(this); stop.setText("TARAMAYI DURDUR"); addFixedButton(layout,stop); stop.setOnClickListener(v -> {stopScan();});
+        Button stop=new Button(this); stop.setText("TARAMAYI DURDUR"); addFixedButton(layout,stop); stop.setOnClickListener(v -> chooseStopMode());
         Button merge=new Button(this); merge.setText("SEÇİLENLERİ BİRLEŞTİR"); addFixedButton(layout,merge); merge.setOnClickListener(v->mergeFolders());
         Button delete=new Button(this); delete.setText("SEÇİLENLERİ SİL"); addFixedButton(layout,delete); delete.setOnClickListener(v->deleteFolders());
         LinearLayout exportRow=new LinearLayout(this); exportRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -333,15 +333,16 @@ public class MainActivity extends Activity {
         }
         if(lists>5)labels.append("\n+ ").append(lists-5).append(" liste");
         String message="Yalnızca erişim ve test izniniz olan, yaşa uygun yayınları tarayın.\n\nSeçili liste: "+lists+" | Kanal: "+count+labels+
-            "\n\nYeni tarama seçili listeleri kuyruğa ekler. Devam et yalnızca kayıtlı bekleyen taramayı çalıştırır.";
+            "\n\nYeni listeyle başlat: eski bekleyen kuyruk arşivlenir, seçili liste sıfırdan taranır. Devam et: mevcut kuyruğu kaldığı yerden sürdürür.";
         android.app.AlertDialog.Builder dialog=new android.app.AlertDialog.Builder(this)
             .setTitle("Tarama seçimi").setMessage(message).setNegativeButton("İptal",null)
             .setNeutralButton("Bekleyene devam et",(d,w)->startScan(true));
-        if(lists>0)dialog.setPositiveButton("Seçili listeyi tara",(d,w)->startScan(false));
+        if(lists>0)dialog.setPositiveButton("Yeni listeyle başlat",(d,w)->startScan(false,true));
         dialog.show();
     }
     private void startScan(){startScan(false);}
-    private void startScan(boolean resumeOnly){
+    private void startScan(boolean resumeOnly){startScan(resumeOnly,false);}
+    private void startScan(boolean resumeOnly,boolean fresh){
         if(preparingScan){result.setText("Liste hazırlanıyor; lütfen bekleyin.");return;}
         if(!visible){status.setText("Taramayı başlatmak için uygulamayı açın.");return;}
         if(!storageOK){result.setText("Kayıtlar okunamadı.");return;}
@@ -367,13 +368,13 @@ public class MainActivity extends Activity {
                         out.flush();stream.getFD().sync();
                     }
                     synchronized(ScanService.QUEUE_LOCK){
-                        File ready=new File(getFilesDir(),"scan_wait_"+System.currentTimeMillis()+"_"+UUID.randomUUID()+".m3u");
+                        File ready=new File(getFilesDir(),(fresh?"scan_new_":"scan_wait_")+System.currentTimeMillis()+"_"+UUID.randomUUID()+".m3u");
                         if(!temp.renameTo(ready))throw new IOException("Kuyruk dosyası kaydedilemedi.");
                         temp=null;
                     }
                 }else{
                     try(ScanStore scanStore=new ScanStore(this)){
-                        if(!scanStore.hasPending()&&ScanService.waitingFiles(this).length==0)throw new IOException("Önce yayın listesi seçin.");
+                        if(!scanStore.hasPending()&&ScanService.waitingFiles(this).length==0&&ScanService.freshFiles(this).length==0)throw new IOException("Önce yayın listesi seçin.");
                     }
                 }
             }catch(Exception e){error=e.getMessage()==null?"Liste hazırlanamadı.":e.getMessage();}
@@ -516,6 +517,20 @@ public class MainActivity extends Activity {
         }).start();
     }
 
+    private void chooseStopMode(){
+        new android.app.AlertDialog.Builder(this).setTitle("Tarama yönetimi")
+            .setItems(new String[]{"Duraklat (sonra devam et)","Eski kuyruğu iptal et"},(d,w)->{
+                if(w==0){stopScan();return;}
+                if(preparingScan){Toast.makeText(this,"Liste hazırlanıyor; lütfen bekleyin.",Toast.LENGTH_LONG).show();return;}
+                new android.app.AlertDialog.Builder(this).setTitle("Eski kuyruk iptal edilsin mi?")
+                    .setMessage("Taranmış sonuçlar arşivlenir. Bekleyen iş artık otomatik başlamaz. Kayıtlı listeler ve dışa aktarılan dosyalar silinmez.")
+                    .setNegativeButton("Vazgeç",null)
+                    .setPositiveButton("Kuyruğu iptal et",(confirm,which)->{
+                        try{startService(new Intent(this,ScanService.class).setAction(ScanService.CANCEL));}
+                        catch(Exception e){Toast.makeText(this,"İptal işlemi başlatılamadı.",Toast.LENGTH_LONG).show();}
+                    }).show();
+            }).setNegativeButton("Kapat",null).show();
+    }
     private void stopScan(){
         if(ScanService.running)startService(new Intent(this,ScanService.class).setAction(ScanService.STOP));
         else status.setText("Aktif tarama yok.");
