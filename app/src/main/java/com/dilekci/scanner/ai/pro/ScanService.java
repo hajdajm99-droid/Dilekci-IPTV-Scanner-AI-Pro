@@ -344,7 +344,7 @@ public class ScanService extends Service {
         maybeFlushResults();
         currentUrl=null;currentName=null;index++;
         if(consecutiveErrors>=3){consecutiveErrors=0;recoveries++;disconnect();handler.postDelayed(this::connect,1500);return;}
-        handler.postDelayed(this::next,250);
+        handler.postDelayed(this::next,2000);
     }
     private void recordResult(String result,int width,int height,String u,String name){
         if("system_deferred".equals(result)){systemDeferred++;return;}
