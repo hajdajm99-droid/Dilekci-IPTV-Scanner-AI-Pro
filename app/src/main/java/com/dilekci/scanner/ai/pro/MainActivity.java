@@ -1078,7 +1078,36 @@ public class MainActivity extends Activity {
         int initial=preferredLabel==null?0:labels.indexOf(preferredLabel);if(initial<0)initial=0;
         display.accept(initial);list.requestFocus();list.setSelection(initial);
     }
-    // Scan reports contain aggregate counts only, never channel URLs or account credentials.
+    // Local reports may include bounded diagnostic details; sharing remains aggregate-only.
+    private static final String LOCAL_DIAGNOSTIC_HEADER="\n\nKANAL BAZLI HATA TEŞHİSİ (yerel)";
+    private String reportDiagnosticText(String value,int max){
+        if(value==null||value.trim().isEmpty())return "Ayrıntı kaydedilmemiş";
+        String clean=value.replaceAll("[\\p{Cntrl}\\p{Zl}\\p{Zp}]"," ").trim();
+        return clean.length()>max?clean.substring(0,max):clean;
+    }
+    private String localReportDiagnostics(ScanStore store){
+        StringBuilder out=new StringBuilder(LOCAL_DIAGNOSTIC_HEADER);
+        int count=0,bytes=0;
+        try(android.database.Cursor rows=store.getReadableDatabase().rawQuery(
+            "SELECT name,result,detail FROM queue WHERE result IS NOT NULL AND NOT "+
+            "((result='strict_ok' AND COALESCE(height,0)>=720 AND COALESCE(width,0)>0) OR (result='ok' AND COALESCE(height,0)>=720)) "+
+            "ORDER BY CASE WHEN result='unverified' THEN 0 ELSE 1 END,id LIMIT 21",null)){
+            while(rows.moveToNext()){
+                String line="\n• "+reportDiagnosticText(rows.getString(0),100)+" — "+reportDiagnosticText(rows.getString(1),32)+
+                    "\n  "+reportDiagnosticText(rows.getString(2),300);
+                int size=line.getBytes(StandardCharsets.UTF_8).length;
+                if(count>=20||bytes+size>11000){
+                    out.append("\nDiğer ayrıntılar SQLite kayıtlarında korunur (rapor gösterim sınırı).");break;
+                }
+                out.append(line);bytes+=size;count++;
+            }
+        }
+        return count==0?"":out.toString();
+    }
+    private String aggregateReportOnly(String report){
+        int i=report.indexOf(LOCAL_DIAGNOSTIC_HEADER);
+        return i<0?report:report.substring(0,i);
+    }
     private File scanReportDirectory(){return new File(getFilesDir(),"scan_reports_v10");}
     private String readScanReport(){
         try(ScanStore store=new ScanStore(this);
@@ -1108,7 +1137,8 @@ public class MainActivity extends Activity {
                 "\nTakılan : "+stalled+"\nZaman aşımı : "+timeout+"\nSistem hatası : "+system+"\nDiğer : "+other+
                 "\n\nSQLite kayıt sayısı : "+recorded+
                 (recorded==done?"\nSayaç tutarlılığı : Uyumlu":"\nSayaç tutarlılığı : Kontrol gerekli")+
-                "\n\nNot: Eski başarılı kayıtlar sıkı teste dahil değildir. Görüntü doğrulaması olmayan kayıtlar yeni başarı listesine alınmaz. Ham sayılar tekrar ayıklaması sonrası M3U sayısından farklı olabilir.";
+                "\n\nNot: Eski başarılı kayıtlar sıkı teste dahil değildir. Görüntü doğrulaması olmayan kayıtlar yeni başarı listesine alınmaz. Ham sayılar tekrar ayıklaması sonrası M3U sayısından farklı olabilir."+
+                (done>=total&&!ScanService.running?localReportDiagnostics(store):"");
         }catch(Exception e){throw new IllegalStateException("SQLite raporu okunamadı",e);}
     }
     private File saveScanReport(String report)throws IOException{
@@ -1317,7 +1347,7 @@ public class MainActivity extends Activity {
             },"DilekciReportRead").start();
         };
         refresh.setOnClickListener(v->load.accept(null));
-        aiAnalyze.setOnClickListener(v->{if(!busy[0]&&shown[0]!=null)showAiReportAnalysis(shown[0]);});
+        aiAnalyze.setOnClickListener(v->{if(!busy[0]&&shown[0]!=null)showAiReportAnalysis(aggregateReportOnly(shown[0]));});
         save.setOnClickListener(v->{
             if(busy[0]||shown[0]==null||chosen[0]!=null)return;
             final String report=shown[0];busy[0]=true;updateButtons.run();
@@ -1375,7 +1405,7 @@ public class MainActivity extends Activity {
         send.setOnClickListener(v->{
             if(busy[0]||shown[0]==null)return;
             Intent share=new Intent(Intent.ACTION_SEND);share.setType("text/plain");
-            share.putExtra(Intent.EXTRA_SUBJECT,"Dilekçi tarama sonuç raporu");share.putExtra(Intent.EXTRA_TEXT,shown[0]);
+            share.putExtra(Intent.EXTRA_SUBJECT,"Dilekçi tarama sonuç raporu");share.putExtra(Intent.EXTRA_TEXT,aggregateReportOnly(shown[0]));
             try{startActivity(Intent.createChooser(share,"Raporu gönder"));}catch(Exception e){Toast.makeText(this,"Paylaşım uygulaması bulunamadı.",Toast.LENGTH_SHORT).show();}
         });
         research.setOnClickListener(v->{if(busy[0])return;dialog.dismiss();showResearchResults();});
