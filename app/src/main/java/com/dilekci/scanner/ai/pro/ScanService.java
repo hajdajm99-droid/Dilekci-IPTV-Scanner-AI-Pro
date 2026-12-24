@@ -17,6 +17,24 @@ public class ScanService extends Service {
     public static volatile boolean running=false;
     public static volatile Surface surface;
     private static volatile ScanService instance;
+    public static final Object QUEUE_LOCK=new Object();
+    // Prevent finishing a job while an approved batch is being prepared in this process.
+    public static int queueBuilders=0; // Access only under QUEUE_LOCK.
+    public static File[] waitingFiles(Context context){
+        File[] files=context.getFilesDir().listFiles((dir,name)->name.startsWith("scan_wait_")&&name.endsWith(".m3u"));
+        if(files==null)return new File[0];
+        Arrays.sort(files,Comparator.comparing(File::getName));return files;
+    }
+    private void consumeWaiting(File file)throws IOException{
+        if(!file.delete()&&file.exists())throw new IOException("Bekleyen dosya kaldırılamadı; kayıt korundu.");
+    }
+    private void appendWaiting()throws IOException{
+        for(File file:waitingFiles(this)){
+            int added=store.appendQueue(file);
+            if(added<0)return; // Finish this job first; keep overflow batch intact.
+            consumeWaiting(file);total+=added;
+        }
+    }
     private HandlerThread worker;
     private Handler handler;
     private volatile boolean destroyed;
@@ -126,7 +144,14 @@ public class ScanService extends Service {
     @Override public int onStartCommand(Intent intent,int flags,int id){
         if(intent==null||STOP.equals(intent.getAction())){handler.post(()->end("Tarama durduruldu."+counters()));return START_NOT_STICKY;}
         if(!START.equals(intent.getAction()))return START_NOT_STICKY;
-        if(running)return START_NOT_STICKY;
+        if(running){
+            handler.post(()->{
+                if(!running||destroyed||store==null)return;
+                try{appendWaiting();update("Kuyruk güncellendi | "+index+"/"+total+counters());}
+                catch(Exception e){end("Bekleyen kuyruk işlenemedi; kayıtlar korundu."+counters());}
+            });
+            return START_NOT_STICKY;
+        }
         running=true;status="Liste hazırlanıyor";startForeground(71,notification());
         handler.post(this::begin);return START_NOT_STICKY;
     }
@@ -136,7 +161,11 @@ public class ScanService extends Service {
         closeStore();passed.clear();bestUrl.clear();bestQuality.clear();retryCount=dirtyCount=systemRetries=0;currentUrl=currentName=null;dirty=false;lastSavedAt=SystemClock.elapsedRealtime();nextExportAttemptAt=0;exportFailureStreak=0;index=0;duplicates=systemDeferred=legacyPassed=unverified=0;failed=lowQuality=stalled=timedOut=saveErrors=0;exportUri=null;exportPublished=false;exportRecreated=false;exportName="DILEKCI_BASARILI_SIKI_"+System.currentTimeMillis()+".m3u";
         try {
             store=new ScanStore(this);
-            if(!store.hasPending()) store.replaceQueue(new File(getFilesDir(),"scan_queue.m3u"));
+            if(!store.hasPending()){
+                File[] waiting=waitingFiles(this);
+                if(waiting.length==0){end("Bekleyen yeni tarama yok.",false);return;}
+                store.replaceQueue(waiting[0]);consumeWaiting(waiting[0]);
+            }
             try(Cursor c=store.progress()){
                 if(!c.moveToFirst()) throw new IOException("Tarama kaydı yok");
                 total=c.getInt(0);index=c.getInt(1);
@@ -145,6 +174,7 @@ public class ScanService extends Service {
                 while(c.moveToNext()) recordResult(c.getString(3),c.getInt(4),c.getInt(5),c.getString(1),c.getString(2));
             }
             if(!passed.isEmpty()){dirty=true;dirtyCount=passed.size();}
+            appendWaiting();
             if(index>=total){completeJob();return;}
             connect();
         }catch(Exception e){end("SQLite hatası: "+e.getClass().getSimpleName());}
@@ -207,14 +237,26 @@ public class ScanService extends Service {
         if(dirtyCount>=batch||now-lastSavedAt>=interval)flushResults(false);
     }
     private void completeJob(){
+        synchronized(QUEUE_LOCK){if(queueBuilders>0){handler.postDelayed(this::completeJob,500);return;}}
+        try{appendWaiting();}catch(Exception e){end("Bekleyen kuyruk işlenemedi; kayıtlar korundu."+counters());return;}
+        if(index<total){next();return;}
         dirty=!passed.isEmpty();
         flushResults(true);
         if(dirty){
             end("Tarama tamamlandı: "+index+"/"+total+" | M3U kaydı bekliyor."+counters(),false);
             return;
         }
-        try{store.markExported();}catch(Exception e){end("SQLite dışa aktarma işareti kaydedilemedi."+counters(),false);return;}
-        end("Bitti: "+index+"/"+total+(passed.isEmpty()?" | Sıkı test geçen kayıt yok; M3U oluşturulmadı.":"")+counters(),false);
+        synchronized(QUEUE_LOCK){
+            if(queueBuilders>0){handler.postDelayed(this::completeJob,500);return;}
+            try{appendWaiting();}catch(Exception e){end("Bekleyen kuyruk işlenemedi; kayıtlar korundu."+counters(),false);return;}
+            if(index<total){handler.post(this::next);return;}
+            try{store.markExported();}catch(Exception e){end("SQLite dışa aktarma işareti kaydedilemedi."+counters(),false);return;}
+            if(waitingFiles(this).length>0){
+                // Existing limit exceeded: keep next batch intact and start it only after successful export.
+                handler.post(this::begin);return;
+            }
+            end("Bitti: "+index+"/"+total+(passed.isEmpty()?" | Sıkı test geçen kayıt yok; M3U oluşturulmadı.":"")+counters(),false);
+        }
     }
     private void flushResults(boolean force){
         if(!dirty)return;
