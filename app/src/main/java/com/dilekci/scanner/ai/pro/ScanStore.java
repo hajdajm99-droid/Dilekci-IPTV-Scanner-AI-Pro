@@ -43,10 +43,10 @@ public final class ScanStore extends SQLiteOpenHelper {
         ContentValues row=new ContentValues();row.put("filename",source.getName());
         db.insertOrThrow("batch_receipts",null,row);
     }
-    private void archiveCompleted(SQLiteDatabase db) throws java.io.IOException {
+    private void archiveCurrent(SQLiteDatabase db, boolean allowInterrupted) throws java.io.IOException {
         try (Cursor c=db.rawQuery("SELECT total,done,exported FROM job WHERE id=1",null)) {
             if(!c.moveToFirst())return;
-            if(c.getInt(1)!=c.getInt(0)||c.getInt(2)!=1)
+            if(!allowInterrupted&&(c.getInt(1)!=c.getInt(0)||c.getInt(2)!=1))
                 throw new java.io.IOException("Önce mevcut taramayı tamamlayın ve kaydedin.");
             ContentValues row=new ContentValues();row.put("total",c.getInt(0));
             row.put("done",c.getInt(1));row.put("exported",c.getInt(2));
@@ -61,12 +61,22 @@ public final class ScanStore extends SQLiteOpenHelper {
         }
     }
     /** Start a fresh job only after the preceding one is durably closed. */
-    public int replaceQueue(java.io.File source) throws java.io.IOException {
+    public int replaceQueue(java.io.File source) throws java.io.IOException {return replaceQueue(source,false);}
+    public int startFreshQueue(java.io.File source) throws java.io.IOException {return replaceQueue(source,true);}
+    public void cancelQueue() throws java.io.IOException {
+        SQLiteDatabase db=getWritableDatabase();db.beginTransactionNonExclusive();
+        try{
+            archiveCurrent(db,true);
+            db.delete("queue",null,null);db.delete("job",null,null);
+            db.setTransactionSuccessful();
+        }finally{db.endTransaction();}
+    }
+    private int replaceQueue(java.io.File source,boolean fresh) throws java.io.IOException {
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransactionNonExclusive();
         try {
             if(received(db,source)){db.setTransactionSuccessful();return 0;}
-            archiveCompleted(db);
+            archiveCurrent(db,fresh);
             db.delete("queue", null, null);
             db.delete("job", null, null);
             int count = 0;
