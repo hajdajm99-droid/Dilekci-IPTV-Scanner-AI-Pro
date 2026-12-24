@@ -25,18 +25,29 @@ public class ScanService extends Service {
         if(files==null)return new File[0];
         Arrays.sort(files,Comparator.comparing(File::getName));return files;
     }
-    private void consumeWaiting(File file)throws IOException{
-        if(!file.delete()&&file.exists())throw new IOException("Bekleyen dosya kaldırılamadı; kayıt korundu.");
+    private void consumeWaiting(File file){
+        // An atomic receipt already exists; a filesystem cleanup failure must not replay a batch.
+        if(!file.delete()&&file.exists())android.util.Log.w("DilekciScan","Processed batch cleanup deferred");
+    }
+    private boolean hasWaitingWork(){
+        for(File file:waitingFiles(this)){
+            if(store.wasReceived(file)){consumeWaiting(file);continue;}
+            return true;
+        }
+        return false;
     }
     private void appendWaiting()throws IOException{
+        if(index>=total)return; // A fully tested job must never take a new batch.
         for(File file:waitingFiles(this)){
+            if(store.wasReceived(file)){consumeWaiting(file);continue;}
             int added=store.appendQueue(file);
             if(added<0)return; // Finish this job first; keep overflow batch intact.
             consumeWaiting(file);total+=added;
         }
     }
     private HandlerThread worker;
-    private Handler handler;
+    private Handler handler, commands;
+    private int handledStartId;
     private volatile boolean destroyed;
     private Messenger remote;
     private ServiceConnection connection;
@@ -131,7 +142,7 @@ public class ScanService extends Service {
         Surface p=surface;b.putParcelable("surface",p!=null&&p.isValid()?p:null);m.setData(b);
         try{remote.send(m);}catch(Exception e){recover("Önizleme bağlantısı kesildi");}
     }
-    @Override public void onCreate(){super.onCreate();worker=new HandlerThread("DilekciScan",android.os.Process.THREAD_PRIORITY_BACKGROUND);worker.start();handler=new Handler(worker.getLooper());replies=new Messenger(new Handler(worker.getLooper(),this::receive));instance=this;
+    @Override public void onCreate(){super.onCreate();worker=new HandlerThread("DilekciScan",android.os.Process.THREAD_PRIORITY_BACKGROUND);worker.start();handler=new Handler(worker.getLooper());commands=new Handler(worker.getLooper());replies=new Messenger(new Handler(worker.getLooper(),this::receive));instance=this;
         if(Build.VERSION.SDK_INT>=26)getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel("scan","Kanal tarama",NotificationManager.IMPORTANCE_LOW));
     }
     private Notification notification(){
@@ -142,18 +153,26 @@ public class ScanService extends Service {
     }
     private void update(String s){status=s;getSystemService(NotificationManager.class).notify(71,notification());}
     @Override public int onStartCommand(Intent intent,int flags,int id){
-        if(intent==null||STOP.equals(intent.getAction())){handler.post(()->end("Tarama durduruldu."+counters()));return START_NOT_STICKY;}
-        if(!START.equals(intent.getAction()))return START_NOT_STICKY;
-        if(running){
-            handler.post(()->{
-                if(!running||destroyed||store==null)return;
-                try{appendWaiting();update("Kuyruk güncellendi | "+index+"/"+total+counters());}
-                catch(Exception e){end("Bekleyen kuyruk işlenemedi; kayıtlar korundu."+counters());}
+        final String action=intent==null?STOP:intent.getAction();
+        if(!START.equals(action)&&!STOP.equals(action))return START_NOT_STICKY;
+        synchronized(QUEUE_LOCK){
+            if(START.equals(action))startForeground(71,notification());
+            // Serialize commands separately from playback callbacks. end() must not erase a newer START.
+            commands.post(()->{
+                if(destroyed)return;
+                handledStartId=id;
+                if(STOP.equals(action)){end("Tarama durduruldu."+counters());return;}
+                if(running&&store!=null){
+                    try{
+                        appendWaiting();
+                        update("Kuyruk güncellendi | "+index+"/"+total+counters());
+                    }catch(Exception e){end("Bekleyen kuyruk işlenemedi; kayıtlar korundu."+counters());}
+                    return;
+                }
+                running=true;update("Liste hazırlanıyor");begin();
             });
-            return START_NOT_STICKY;
         }
-        running=true;status="Liste hazırlanıyor";startForeground(71,notification());
-        handler.post(this::begin);return START_NOT_STICKY;
+        return START_NOT_STICKY;
     }
     private void begin(){
         if(destroyed||!running)return;
@@ -162,9 +181,14 @@ public class ScanService extends Service {
         try {
             store=new ScanStore(this);
             if(!store.hasPending()){
-                File[] waiting=waitingFiles(this);
-                if(waiting.length==0){end("Bekleyen yeni tarama yok.",false);return;}
-                store.replaceQueue(waiting[0]);consumeWaiting(waiting[0]);
+                boolean started=false;
+                for(File file:waitingFiles(this)){
+                    if(store.wasReceived(file)){consumeWaiting(file);continue;}
+                    int count=store.replaceQueue(file);
+                    consumeWaiting(file);
+                    if(count>0){started=true;break;}
+                }
+                if(!started){end("Bekleyen yeni tarama yok.",false);return;}
             }
             try(Cursor c=store.progress()){
                 if(!c.moveToFirst()) throw new IOException("Tarama kaydı yok");
@@ -174,8 +198,8 @@ public class ScanService extends Service {
                 while(c.moveToNext()) recordResult(c.getString(3),c.getInt(4),c.getInt(5),c.getString(1),c.getString(2));
             }
             if(!passed.isEmpty()){dirty=true;dirtyCount=passed.size();}
-            appendWaiting();
             if(index>=total){completeJob();return;}
+            appendWaiting();
             connect();
         }catch(Exception e){end("SQLite hatası: "+e.getClass().getSimpleName());}
 
@@ -238,7 +262,6 @@ public class ScanService extends Service {
     }
     private void completeJob(){
         synchronized(QUEUE_LOCK){if(queueBuilders>0){handler.postDelayed(this::completeJob,500);return;}}
-        try{appendWaiting();}catch(Exception e){end("Bekleyen kuyruk işlenemedi; kayıtlar korundu."+counters());return;}
         if(index<total){next();return;}
         dirty=!passed.isEmpty();
         flushResults(true);
@@ -248,11 +271,9 @@ public class ScanService extends Service {
         }
         synchronized(QUEUE_LOCK){
             if(queueBuilders>0){handler.postDelayed(this::completeJob,500);return;}
-            try{appendWaiting();}catch(Exception e){end("Bekleyen kuyruk işlenemedi; kayıtlar korundu."+counters(),false);return;}
-            if(index<total){handler.post(this::next);return;}
             try{store.markExported();}catch(Exception e){end("SQLite dışa aktarma işareti kaydedilemedi."+counters(),false);return;}
-            if(waitingFiles(this).length>0){
-                // Existing limit exceeded: keep next batch intact and start it only after successful export.
+            if(hasWaitingWork()){
+                // A completed job stays closed; the next waiting batch starts a fresh job.
                 handler.post(this::begin);return;
             }
             end("Bitti: "+index+"/"+total+(passed.isEmpty()?" | Sıkı test geçen kayıt yok; M3U oluşturulmadı.":"")+counters(),false);
@@ -330,10 +351,14 @@ public class ScanService extends Service {
         if(flushOnExit)flushResults(true);
         if(dirty)s+=" | Son kayıt başarısız: "+lastSaveError;
         if(remote!=null)try{remote.send(Message.obtain(null,PlayerService.STOP));}catch(Exception ignored){}
-        disconnect();closeStore();passed.clear();bestUrl.clear();bestQuality.clear();currentUrl=null;currentName=null;status=s;stopForeground(true);stopSelf();
+        disconnect();closeStore();passed.clear();bestUrl.clear();bestQuality.clear();currentUrl=null;currentName=null;status=s;
+        synchronized(QUEUE_LOCK){
+            // A later START may already be queued; never stop it or discard its command.
+            if(stopSelfResult(handledStartId))stopForeground(true);
+        }
     }
     @Override public void onDestroy(){
-        destroyed=true;running=false;if(instance==this)instance=null;
+        destroyed=true;if(instance==this){running=false;instance=null;}
         handler.post(()->{token++;inFlight=false;handler.removeCallbacksAndMessages(null);disconnect();closeStore();passed.clear();bestUrl.clear();bestQuality.clear();worker.quitSafely();});super.onDestroy();
     }
     @Override public IBinder onBind(Intent i){return null;}
