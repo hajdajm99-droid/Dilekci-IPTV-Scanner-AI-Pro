@@ -174,7 +174,7 @@ public class ScanService extends Service {
             if(++systemRetries>2){
                 if(currentUrl==null){end("Sistem kurtarılamadı."+counters());return;}
                 // Preserve a distinct, durable outcome; never export as a passed channel.
-                finish("system_deferred",0,0);
+                finish("system_deferred",0,0,reason);
                 return;
             }
         }else if(++connectionFailures>=3){end("Oynatıcı bağlantısı kurulamadı."+counters());return;}
@@ -197,8 +197,10 @@ public class ScanService extends Service {
         if(result.startsWith("SYSTEM") || lastDetail.startsWith("SYSTEM:")){recover("Sistem hatası; kanal yeniden denenecek");return true;}
         if("error".equals(result)) consecutiveErrors++; else consecutiveErrors=0;
         if("strict_ok".equals(result) && data.getInt("height")>=720 && data.getInt("width")>0) checkingRecovery=false;
-        if("strict_ok".equals(result) && (data.getInt("height")<720 || data.getInt("width")<=0))result="unverified";
-        finish(result,data.getInt("width"),data.getInt("height"));return true;
+        if("strict_ok".equals(result) && (data.getInt("height")<720 || data.getInt("width")<=0)){
+            result="unverified";lastDetail="Doğrulama: sonuç görüntü boyutu geçersiz";
+        }
+        finish(result,data.getInt("width"),data.getInt("height"),lastDetail);return true;
     }
     private ScanStore store;
     private long currentId;
@@ -336,10 +338,17 @@ public class ScanService extends Service {
         handler.removeCallbacks(deadline);handler.postDelayed(deadline,120000);
         try{remote.send(m);}catch(Exception e){recover("Oynatıcı bağlantısı kesildi");}
     }
-    private void finish(String result,int width,int height){
+    private void finish(String result,int width,int height,String detail){
         closeDiagnosis(result);
         handler.removeCallbacks(deadline);inFlight=false;token++;
-        try{store.complete(currentId,result,width,height);}catch(Exception e){end("SQLite kayıt hatası; kanal beklemede."+counters());return;}
+        // Persist only this attempt's diagnostic detail, atomically with its result.
+        // The player supplies fixed diagnostic text, not URLs or credentials.
+        String savedDetail=null;
+        if(!"strict_ok".equals(result)&&!"ok".equals(result)){
+            savedDetail=(detail==null||detail.trim().isEmpty())?"Oynatıcı ayrıntılı neden bildirmedi":detail;
+            if(!diagnosticPrevious.isEmpty())savedDetail+=" | "+diagnosticPrevious;
+        }
+        try{store.complete(currentId,result,width,height,savedDetail);}catch(Exception e){end("SQLite kayıt hatası; kanal beklemede."+counters());return;}
         recordResult(result,width,height,currentUrl,currentName);
         maybeFlushResults();
         currentUrl=null;currentName=null;index++;
