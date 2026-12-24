@@ -342,7 +342,8 @@ public class MainActivity extends Activity {
     }
     private void startScan(){startScan(false);}
     private void startScan(boolean resumeOnly){startScan(resumeOnly,false);}
-    private void startScan(boolean resumeOnly,boolean fresh){
+    private void startScan(boolean resumeOnly,boolean fresh){startScan(resumeOnly,fresh,false);}
+    private void startScan(boolean resumeOnly,boolean fresh,boolean mergeSingleOutput){
         if(preparingScan){result.setText("Liste hazırlanıyor; lütfen bekleyin.");return;}
         if(!visible){status.setText("Taramayı başlatmak için uygulamayı açın.");return;}
         if(!storageOK){result.setText("Kayıtlar okunamadı.");return;}
@@ -368,7 +369,7 @@ public class MainActivity extends Activity {
                         out.flush();stream.getFD().sync();
                     }
                     synchronized(ScanService.QUEUE_LOCK){
-                        File ready=new File(getFilesDir(),(fresh?"scan_new_":"scan_wait_")+System.currentTimeMillis()+"_"+UUID.randomUUID()+".m3u");
+                        File ready=new File(getFilesDir(),(fresh?"scan_new_":"scan_wait_")+System.currentTimeMillis()+"_"+(mergeSingleOutput?"merge_":"")+UUID.randomUUID()+".m3u");
                         if(!temp.renameTo(ready))throw new IOException("Kuyruk dosyası kaydedilemedi.");
                         temp=null;
                     }
@@ -614,10 +615,10 @@ public class MainActivity extends Activity {
         for(String id:selected){Map<String,String> entries=saved.get(id);if(entries!=null)sources.add(entries);}
         if(sources.size()<2){result.setText("En az iki klasör seçin.");return;}
         new android.app.AlertDialog.Builder(this).setTitle("Çoklu liste birleştirme")
-            .setMessage(sources.size()+" liste seçildi. Orijinal listeler korunur. Yalnızca erişim ve test izniniz olan yayınları tarayın. Yeni kanallar mevcut kuyruğun sonuna eklenir; aynı adres tekrar taranmaz.")
+            .setMessage(sources.size()+" liste seçildi. Orijinal listeler korunur. Yalnızca erişim ve test izniniz olan, yaşa uygun yayınları tarayın. Eski bekleyen kuyruk arşivlenir. Seçili listeler tek tarama olur; aynı adres tekrar taranmaz. Tamamlandığında yalnızca bir ortak sonuç M3U dosyası oluşturulur (başarılı kanal varsa).")
             .setNegativeButton("İptal",null)
             .setNeutralButton("Yeni liste kaydet",(d,w)->mergeAndSave(sources))
-            .setPositiveButton("Birleştir ve tara",(d,w)->startScan()).show();
+            .setPositiveButton("Birleştir ve tara",(d,w)->startScan(false,true,true)).show();
     }
     private void mergeAndSave(ArrayList<Map<String,String>> sources){
         if(ScanService.running||preparingScan){Toast.makeText(this,"Yeni kayıt oluşturmak için taramanın durmasını bekleyin; tarama kuyruğuna ekleme kullanılabilir.",Toast.LENGTH_LONG).show();return;}
