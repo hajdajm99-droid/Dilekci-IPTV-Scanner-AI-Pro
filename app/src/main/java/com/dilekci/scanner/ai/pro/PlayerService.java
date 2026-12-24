@@ -16,6 +16,7 @@ public class PlayerService extends Service {
     public static final int STOP = 2;
     public static final int PREVIEW = 3;
     public static final int RESULT = 4;
+    public static final int PHASE = 5; // Diagnostic only; no change to test results.
 
     private HandlerThread worker;
     private Handler handler;
@@ -93,12 +94,32 @@ public class PlayerService extends Service {
         watchdog.post(guard);
     }
 
+    // No URLs, video frames or account details are included in diagnostic messages.
+    private void reportPhase(Messenger target, int requestToken, String phase) {
+        if (target == null) return;
+        try {
+            Message message = Message.obtain(null, PHASE);
+            message.arg1 = requestToken;
+            Bundle detail = new Bundle();
+            detail.putString("phase", phase);
+            message.setData(detail);
+            target.send(message);
+        } catch (RemoteException | RuntimeException ignored) {
+            // Diagnostics must never interrupt the normal test.
+        }
+    }
+
+    private void reportPhase(String phase) {
+        reportPhase(client, token, phase);
+    }
+
     private boolean receive(Message msg) {
         if (destroyed || restartPending) return true;
 
         switch (msg.what) {
 
             case PLAY:
+                reportPhase(msg.replyTo, msg.arg1, "Geçiş / önceki oynatıcı kapatılıyor");
                 boolean clean = release();
 
                 client = msg.replyTo;
@@ -110,6 +131,7 @@ public class PlayerService extends Service {
                     return true;
                 }
 
+                reportPhase("Bağlantı ve hazırlık");
                 play(msg.getData());
                 return true;
 
@@ -136,6 +158,7 @@ public class PlayerService extends Service {
                 Surface incoming = data.getParcelable("surface");
                 if (incoming != null && incoming != old) incoming.release();
             } catch (Exception ignored) {}
+            reportPhase("Önizleme yüzeyi değişti");
             finish(generation, "unverified", 0, 0);
             return;
         }
@@ -229,6 +252,7 @@ public class PlayerService extends Service {
                 if (!active || g != generation || p != player) return;
 
                 try {
+                    reportPhase("İlk görüntü bekleniyor");
                     p.start();
                     sample(g);
 
@@ -309,6 +333,7 @@ public class PlayerService extends Service {
                             }
                             long now = SystemClock.elapsedRealtime();
                             if (!windowStarted) {
+                                reportPhase("60 sn kesintisiz görüntü testi");
                                 windowStarted = true;
                                 stableSince = lastVisualChange = now;
                                 startPosition = pos;
@@ -358,6 +383,7 @@ public class PlayerService extends Service {
         if (!active || g != generation) return;
 
         active = false;
+        reportPhase("Test bitti / oynatıcı kapatılıyor");
         boolean clean = release();
         if (!clean) {
             result = "error";
