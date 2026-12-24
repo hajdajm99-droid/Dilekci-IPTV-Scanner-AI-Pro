@@ -65,6 +65,35 @@ public final class ScanStore extends SQLiteOpenHelper {
             return count;
         } finally { db.endTransaction(); }
     }
+    /** Add unique URLs to the current unfinished job, without touching results.
+     * Returns -1 if the batch would exceed the existing 50,000-channel limit. */
+    public int appendQueue(java.io.File source) throws java.io.IOException {
+        SQLiteDatabase db=getWritableDatabase();db.beginTransactionNonExclusive();
+        try{
+            int total;
+            try(Cursor cursor=db.rawQuery("SELECT total FROM job WHERE id=1 AND exported=0",null)){
+                if(!cursor.moveToFirst())throw new java.io.IOException("Aktif tarama yok");
+                total=cursor.getInt(0);
+            }
+            int added=0;String name="Kanal";
+            try(SQLiteStatement insert=db.compileStatement("INSERT OR IGNORE INTO queue(url,name) VALUES (?,?)");
+                java.io.BufferedReader reader=new java.io.BufferedReader(new java.io.InputStreamReader(new java.io.FileInputStream(source),java.nio.charset.StandardCharsets.UTF_8),32768)){
+                String line;
+                while((line=reader.readLine())!=null){
+                    line=line.replace("\uFEFF","").trim();
+                    if(line.startsWith("#EXTINF")){int comma=line.indexOf(',');name=comma<0?"Kanal":line.substring(comma+1).trim();}
+                    else if(line.startsWith("https://")||line.startsWith("http://")){
+                        insert.bindString(1,line);insert.bindString(2,name.isEmpty()?"Kanal":name);
+                        if(insert.executeInsert()!=-1&&total+(++added)>50000)return -1;
+                        name="Kanal";
+                    }
+                }
+            }
+            db.execSQL("UPDATE job SET total=total+? WHERE id=1",new Object[]{added});
+            db.setTransactionSuccessful();return added;
+        }finally{db.endTransaction();}
+    }
+    public Cursor allChannels(){return getReadableDatabase().rawQuery("SELECT url,name FROM queue ORDER BY id",null);}
     public Cursor nextChannel() {
         return getReadableDatabase().rawQuery("SELECT id,url,name FROM queue WHERE result IS NULL ORDER BY id LIMIT 1", null);
     }
