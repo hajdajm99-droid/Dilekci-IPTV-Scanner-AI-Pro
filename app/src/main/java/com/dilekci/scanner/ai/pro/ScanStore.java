@@ -10,8 +10,8 @@ import android.database.sqlite.SQLiteStatement;
 /** Private, durable scan queue. All writes should run on the scan worker. */
 public final class ScanStore extends SQLiteOpenHelper {
     public ScanStore(Context context) {
-        super(context.getApplicationContext(), "scan_progress_v7.db", null, 4);
-        // Version 4 adds a merge-output identity; all existing tables and rows remain.
+        super(context.getApplicationContext(), "scan_progress_v7.db", null, 5);
+        // Version 5 adds nullable diagnostic details; all existing rows remain.
         setWriteAheadLoggingEnabled(true);
     }
     @Override public void onCreate(SQLiteDatabase db) {
@@ -20,6 +20,7 @@ public final class ScanStore extends SQLiteOpenHelper {
         db.execSQL("CREATE INDEX queue_pending_idx ON queue(result, id)");
         createHistory(db);
         createMergeOutput(db);
+        addDiagnosticColumns(db);
     }
     private void createHistory(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE IF NOT EXISTS job_history (id INTEGER PRIMARY KEY, total INTEGER NOT NULL, done INTEGER NOT NULL, exported INTEGER NOT NULL, archived_at INTEGER NOT NULL)");
@@ -29,12 +30,17 @@ public final class ScanStore extends SQLiteOpenHelper {
     private void createMergeOutput(SQLiteDatabase db){
         db.execSQL("CREATE TABLE IF NOT EXISTS merge_output (id INTEGER PRIMARY KEY, name TEXT NOT NULL, uri TEXT, published INTEGER NOT NULL DEFAULT 0)");
     }
+    private void addDiagnosticColumns(SQLiteDatabase db){
+        db.execSQL("ALTER TABLE queue ADD COLUMN detail TEXT");
+        db.execSQL("ALTER TABLE queue_history ADD COLUMN detail TEXT");
+    }
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        if (oldVersion < 1 || oldVersion > 4 || newVersion != 4)
+        if (oldVersion < 1 || oldVersion > 4 || newVersion != 5)
             throw new IllegalStateException("Unsupported scan database migration");
         if (oldVersion == 1) db.execSQL("CREATE INDEX IF NOT EXISTS queue_pending_idx ON queue(result, id)");
         if (oldVersion < 3) createHistory(db);
         if (oldVersion < 4) createMergeOutput(db);
+        if (oldVersion < 5) addDiagnosticColumns(db);
     }
     private boolean received(SQLiteDatabase db, java.io.File source) {
         try (Cursor c=db.rawQuery("SELECT 1 FROM batch_receipts WHERE filename=?",new String[]{source.getName()})) {
@@ -57,7 +63,7 @@ public final class ScanStore extends SQLiteOpenHelper {
             row.put("done",c.getInt(1));row.put("exported",c.getInt(2));
             row.put("archived_at",System.currentTimeMillis());
             long archive=db.insertOrThrow("job_history",null,row);
-            db.execSQL("INSERT INTO queue_history(job_id,channel_id,url,name,result,width,height) SELECT ?,id,url,name,result,width,height FROM queue",new Object[]{archive});
+            db.execSQL("INSERT INTO queue_history(job_id,channel_id,url,name,result,width,height,detail) SELECT ?,id,url,name,result,width,height,detail FROM queue",new Object[]{archive});
         }
     }
     public boolean hasPending() {
@@ -161,11 +167,15 @@ public final class ScanStore extends SQLiteOpenHelper {
         return getReadableDatabase().rawQuery("SELECT id,url,name FROM queue WHERE result IS NULL ORDER BY id LIMIT 1", null);
     }
     public void complete(long id, String result, int width, int height) {
+        complete(id,result,width,height,null);
+    }
+    public void complete(long id, String result, int width, int height, String detail) {
         if (result == null || result.startsWith("SYSTEM")) throw new IllegalArgumentException("Invalid channel result");
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransactionNonExclusive();
         try {
             ContentValues v = new ContentValues(); v.put("result", result); v.put("width", width); v.put("height", height);
+            if(detail!=null&&!detail.isEmpty())v.put("detail",detail.length()>300?detail.substring(0,300):detail);
             if (db.update("queue", v, "id=? AND result IS NULL", new String[]{Long.toString(id)}) != 1) throw new IllegalStateException("Channel already completed or missing");
             db.execSQL("UPDATE job SET done=done+1 WHERE id=1");
             db.setTransactionSuccessful();
