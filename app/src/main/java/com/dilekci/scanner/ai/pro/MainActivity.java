@@ -323,42 +323,51 @@ public class MainActivity extends Activity {
         }
     }
     private void startScan(){
-        if(ScanService.running||preparingScan){result.setText("Önce mevcut taramayı durdurun.");return;}
+        if(preparingScan){result.setText("Liste hazırlanıyor; lütfen bekleyin.");return;}
         if(!visible){status.setText("Taramayı başlatmak için uygulamayı açın.");return;}
+        if(!storageOK){result.setText("Kayıtlar okunamadı.");return;}
         ArrayList<Map<String,String>> sources=new ArrayList<>();for(String id:selected)if(saved.containsKey(id))sources.add(saved.get(id));
-        preparingScan=true;result.setText("Yarım kalan tarama kontrol ediliyor...");
+        preparingScan=true;result.setText("Tarama kuyruğu hazırlanıyor...");
+        if(!sources.isEmpty())synchronized(ScanService.QUEUE_LOCK){ScanService.queueBuilders++;}
         new Thread(()->{
-            boolean pending;
-            try(ScanStore scanStore=new ScanStore(this)){
-                pending=scanStore.hasPending();
-            }catch(Exception e){
-                runOnUiThread(()->{preparingScan=false;if(!isDestroyed()&&!isFinishing())result.setText("SQLite kontrol hatası; kayıtlar değiştirilmedi.");});return;
-            }
-            if(pending){
-                runOnUiThread(()->{
-                    preparingScan=false;
-                    if(isDestroyed()||isFinishing()||!visible||ScanService.running)return;
-                    result.setText("Yarım kalan tarama devam ettiriliyor.");
-                    try{Intent i=new Intent(this,ScanService.class).setAction(ScanService.START);if(android.os.Build.VERSION.SDK_INT>=26)startForegroundService(i);else startService(i);}catch(Exception e){result.setText("Servis başlatılamadı.");}
-                });return;
-            }
-            if(sources.isEmpty()){
-                runOnUiThread(()->{preparingScan=false;if(!isDestroyed()&&!isFinishing()){renderFolders();result.append("\nÖnce yayın listesi seçin.");}});return;
-            }
-            android.util.AtomicFile file=new android.util.AtomicFile(new File(getFilesDir(),"scan_queue.m3u"));FileOutputStream stream=null;
-            int count=0,invalid=0;String error=null;
-            try{stream=file.startWrite();BufferedWriter out=new BufferedWriter(new OutputStreamWriter(stream,StandardCharsets.UTF_8));out.write("#EXTM3U\n");HashSet<String> seen=new HashSet<>();
-                for(Map<String,String> source:sources)for(Map.Entry<String,String> e:source.entrySet()){
-                    String url=e.getKey().trim();if(!validStream(url)){invalid++;continue;}if(!seen.add(url))continue;
-                    if(++count>MAX_SCAN_CHANNELS)throw new IOException("En fazla 50.000 kanal seçin.");
-                    String name=e.getValue()==null?"Kanal":e.getValue().replace('\n',' ').replace('\r',' ').trim();
-                    out.write("#EXTINF:-1,");out.write(name.isEmpty()?"Kanal":name);out.write('\n');out.write(url);out.write('\n');
+            int count=0,invalid=0;String error=null;File temp=null;
+            try{
+                if(!sources.isEmpty()){
+                    temp=File.createTempFile("scan_build_",".part",getFilesDir());
+                    HashSet<String> seen=new HashSet<>();
+                    try(FileOutputStream stream=new FileOutputStream(temp);BufferedWriter out=new BufferedWriter(new OutputStreamWriter(stream,StandardCharsets.UTF_8),32768)){
+                        out.write("#EXTM3U\n");
+                        for(Map<String,String> source:sources)for(Map.Entry<String,String> e:source.entrySet()){
+                            String url=e.getKey().trim();if(!validStream(url)){invalid++;continue;}if(!seen.add(url))continue;
+                            if(++count>MAX_SCAN_CHANNELS)throw new IOException("En fazla 50.000 kanal seçin.");
+                            String name=e.getValue()==null?"Kanal":e.getValue().replace('\n',' ').replace('\r',' ').trim();
+                            out.write("#EXTINF:-1,");out.write(name.isEmpty()?"Kanal":name);out.write('\n');out.write(url);out.write('\n');
+                        }
+                        if(count==0)throw new IOException("Geçerli kanal yok.");
+                        out.flush();stream.getFD().sync();
+                    }
+                    synchronized(ScanService.QUEUE_LOCK){
+                        File ready=new File(getFilesDir(),"scan_wait_"+System.currentTimeMillis()+"_"+UUID.randomUUID()+".m3u");
+                        if(!temp.renameTo(ready))throw new IOException("Kuyruk dosyası kaydedilemedi.");
+                        temp=null;
+                    }
+                }else{
+                    try(ScanStore scanStore=new ScanStore(this)){
+                        if(!scanStore.hasPending()&&ScanService.waitingFiles(this).length==0)throw new IOException("Önce yayın listesi seçin.");
+                    }
                 }
-                if(count==0)throw new IOException("Geçerli kanal yok.");out.flush();file.finishWrite(stream);stream=null;
-            }catch(Exception e){if(stream!=null)file.failWrite(stream);error=e.getMessage()==null?"Liste hazırlanamadı.":e.getMessage();}
+            }catch(Exception e){error=e.getMessage()==null?"Liste hazırlanamadı.":e.getMessage();}
+            finally{if(temp!=null)temp.delete();if(!sources.isEmpty())synchronized(ScanService.QUEUE_LOCK){ScanService.queueBuilders--;}}
             final String failure=error;final int accepted=count,rejected=invalid;
-            runOnUiThread(()->{preparingScan=false;if(isDestroyed()||isFinishing())return;if(failure!=null){result.setText(failure);return;}if(!visible){result.setText("Liste hazır; taramayı tekrar başlatın.");return;}result.setText("Hazır: "+accepted+" | Geçersiz: "+rejected);try{Intent i=new Intent(this,ScanService.class).setAction(ScanService.START);if(android.os.Build.VERSION.SDK_INT>=26)startForegroundService(i);else startService(i);}catch(Exception e){result.setText("Servis başlatılamadı.");}});
-        }).start();
+            runOnUiThread(()->{
+                preparingScan=false;if(isDestroyed()||isFinishing())return;
+                if(failure!=null){result.setText(failure);return;}
+                if(!visible){result.setText("Liste kuyruğa kaydedildi; uygulamayı açıp taramayı başlatın.");return;}
+                result.setText(accepted>0?"Kuyruğa hazır: "+accepted+" | Geçersiz: "+rejected:"Yarım kalan tarama devam ettiriliyor.");
+                try{Intent i=new Intent(this,ScanService.class).setAction(ScanService.START);if(android.os.Build.VERSION.SDK_INT>=26)startForegroundService(i);else startService(i);}
+                catch(Exception e){result.append("\nServis başlatılamadı; bekleyen kuyruk korundu.");}
+            });
+        },"DilekciQueuePrepare").start();
     }
     private void exportLastScan(){
         if(ScanService.running||preparingScan){Toast.makeText(this,"Önce taramayı durdurun.",Toast.LENGTH_LONG).show();return;}
@@ -426,10 +435,15 @@ public class MainActivity extends Activity {
             LinkedHashMap<String,String> channels=new LinkedHashMap<>();String failure=null;
             try{
                 if(mode==0){
+                    try(ScanStore store=new ScanStore(this);android.database.Cursor c=store.allChannels()){
+                        while(c.moveToNext())if(validStream(c.getString(0)))channels.putIfAbsent(c.getString(0),c.getString(1));
+                    }
+                    if(channels.isEmpty()){
                     android.util.AtomicFile source=new android.util.AtomicFile(new File(getFilesDir(),"scan_queue.m3u"));
                     try(BufferedReader in=new BufferedReader(new InputStreamReader(source.openRead(),StandardCharsets.UTF_8))){
                         if(!"#EXTM3U".equals(in.readLine()))throw new IOException("Liste biçimi");
                         String name,url;while((name=in.readLine())!=null){url=in.readLine();if(!name.startsWith("#EXTINF:")||!validStream(url))throw new IOException("Liste biçimi");int comma=name.indexOf(',');channels.putIfAbsent(url,comma<0?"Kanal":name.substring(comma+1));if(channels.size()>MAX_SCAN_CHANNELS)throw new IOException("Kanal sınırı");}
+                    }
                     }
                 }else try(ScanStore store=new ScanStore(this);android.database.Cursor c=store.results()){
                     while(c.moveToNext()){
@@ -559,19 +573,19 @@ public class MainActivity extends Activity {
         result.setText("Toplam kanal: "+totalChannels+" | Seçilen kanal: "+selectedChannels+"\nKlasör: "+saved.size()+" | Liste seçimi: ÜLKELER VE KANALLAR");
     }
     private void mergeFolders(){
-        if(ScanService.running||preparingScan){result.setText("Önce mevcut taramayı durdurun.");return;}
+        if(preparingScan){result.setText("Liste hazırlanıyor; lütfen bekleyin.");return;}
         if(!storageOK){result.setText("Kayıtlar okunamadı.");return;}
         ArrayList<Map<String,String>> sources=new ArrayList<>();
         for(String id:selected){Map<String,String> entries=saved.get(id);if(entries!=null)sources.add(entries);}
         if(sources.size()<2){result.setText("En az iki klasör seçin.");return;}
         new android.app.AlertDialog.Builder(this).setTitle("Çoklu liste birleştirme")
-            .setMessage(sources.size()+" liste seçildi. Orijinal listeler korunur. Yalnızca erişim ve test izniniz olan yayınları tarayın. Yarım kalan tarama varsa önce o devam eder.")
+            .setMessage(sources.size()+" liste seçildi. Orijinal listeler korunur. Yalnızca erişim ve test izniniz olan yayınları tarayın. Yeni kanallar mevcut kuyruğun sonuna eklenir; aynı adres tekrar taranmaz.")
             .setNegativeButton("İptal",null)
             .setNeutralButton("Yeni liste kaydet",(d,w)->mergeAndSave(sources))
             .setPositiveButton("Birleştir ve tara",(d,w)->startScan()).show();
     }
     private void mergeAndSave(ArrayList<Map<String,String>> sources){
-        if(ScanService.running||preparingScan)return;
+        if(ScanService.running||preparingScan){Toast.makeText(this,"Yeni kayıt oluşturmak için taramanın durmasını bekleyin; tarama kuyruğuna ekleme kullanılabilir.",Toast.LENGTH_LONG).show();return;}
         preparingScan=true;result.setText("Listeler birleştiriliyor...");
         new Thread(()->{
             LinkedHashMap<String,String> combined=new LinkedHashMap<>();
@@ -822,7 +836,7 @@ public class MainActivity extends Activity {
     }
     // Select saved folders for the existing scan flow without changing stored lists.
     private void showScanFolderPicker(Map<String,LinkedHashMap<String,String>> snapshot,Runnable after){
-        if(ScanService.running||preparingScan){Toast.makeText(this,"Önce mevcut taramayı durdurun.",Toast.LENGTH_SHORT).show();return;}
+        if(preparingScan){Toast.makeText(this,"Liste hazırlanıyor; lütfen bekleyin.",Toast.LENGTH_SHORT).show();return;}
         if(!storageOK||!sameFolderSnapshot(snapshot)){Toast.makeText(this,"Listeler değişti. Pencereyi yeniden açın.",Toast.LENGTH_LONG).show();return;}
         ArrayList<String> ids=new ArrayList<>(snapshot.keySet());
         if(ids.isEmpty())return;
@@ -854,15 +868,19 @@ public class MainActivity extends Activity {
                 update.run();
             });
             send.setOnClickListener(v->{
-                if(ScanService.running||preparingScan||!storageOK||!sameFolderSnapshot(snapshot)){
-                    Toast.makeText(this,"Listeler değişti veya tarama başladı; seçim uygulanmadı.",Toast.LENGTH_LONG).show();return;
+                if(preparingScan||!storageOK||!sameFolderSnapshot(snapshot)){
+                    Toast.makeText(this,"Listeler değişti veya liste hazırlanıyor; seçim uygulanmadı.",Toast.LENGTH_LONG).show();return;
                 }
                 LinkedHashSet<String> next=new LinkedHashSet<>();
                 for(int i=0;i<ids.size();i++)if(checked[i])next.add(ids.get(i));
                 if(next.isEmpty())return;
                 selected.clear();selected.addAll(next);renderFolders();
-                result.append("\nTarama seçimi hazır. Kalite testini başlatın. Yarım kalan tarama varsa önce mevcut tarama devam eder.");
+                boolean active=ScanService.running;
+                result.append("\nTarama seçimi hazır. Kalite testini başlatın.");
                 picker.dismiss();if(after!=null)after.run();
+                if(active)new android.app.AlertDialog.Builder(this).setTitle("Bekleyen kuyruğa ekle")
+                    .setMessage("Mevcut tarama kesilmez. Yalnızca erişim ve test izniniz olan, yaşa uygun yayınları ekleyin.")
+                    .setNegativeButton("İptal",null).setPositiveButton("Kuyruğa ekle",(confirm,w)->startScan()).show();
             });
             update.run();
         });
