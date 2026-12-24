@@ -103,6 +103,43 @@ public class ScanService extends Service {
     private boolean dirty;
     private final Runnable deadline = () -> recover("Oynatıcı zaman aşımı");
     private Messenger replies;
+    // Diagnostic state stays on the existing scan worker; never changes test outcomes.
+    private long diagnosticStartedAt, diagnosticPhaseAt, diagnosticLongestMs;
+    private String diagnosticPhase="", diagnosticPrevious="", diagnosticLongestPhase="";
+    private String diagnosis(){
+        if(diagnosticStartedAt==0)return "";
+        long elapsed=Math.max(0,diagnosticPhaseAt-diagnosticStartedAt)/1000;
+        return " | Teşhis: "+diagnosticPhase+" (başlangıç +"+elapsed+" sn)"
+                +(diagnosticPrevious.isEmpty()?"":" | Önceki: "+diagnosticPrevious);
+    }
+    private void startDiagnosis(){
+        diagnosticStartedAt=diagnosticPhaseAt=SystemClock.elapsedRealtime();
+        diagnosticLongestMs=0;diagnosticLongestPhase="";
+        diagnosticPhase="Oynatıcıya istek gönderiliyor";
+    }
+    private void recordDiagnosticPhase(long now){
+        if(diagnosticStartedAt==0)return;
+        long duration=Math.max(0,now-diagnosticPhaseAt);
+        if(duration>=diagnosticLongestMs){
+            diagnosticLongestMs=duration;diagnosticLongestPhase=diagnosticPhase;
+        }
+        android.util.Log.d("DilekciScan","Teşhis | "+diagnosticPhase+" | "+duration+" ms");
+    }
+    private void changeDiagnosis(String phase){
+        if(diagnosticStartedAt==0)return;
+        long now=SystemClock.elapsedRealtime();
+        recordDiagnosticPhase(now);
+        diagnosticPhase=phase;diagnosticPhaseAt=now;
+    }
+    private void closeDiagnosis(String state){
+        if(diagnosticStartedAt==0)return;
+        long now=SystemClock.elapsedRealtime();
+        recordDiagnosticPhase(now);
+        long elapsed=Math.max(0,now-diagnosticStartedAt)/1000;
+        diagnosticPrevious=state+" / "+elapsed+" sn; en uzun: "+diagnosticLongestPhase
+                +" "+(diagnosticLongestMs/1000)+" sn";
+        diagnosticStartedAt=0;diagnosticPhaseAt=0;diagnosticPhase="";
+    }
 
     private void connect(){
         if(!running || destroyed || connection!=null)return;
@@ -128,7 +165,10 @@ public class ScanService extends Service {
     }
     private void recover(String reason){
         if(!running||destroyed)return;
-        boolean had=inFlight;inFlight=false;token++;disconnect();
+        boolean had=inFlight;
+        String recoveryDiagnosis=had?diagnosis():"";
+        if(had)closeDiagnosis("Kurtarma: "+diagnosticPhase);
+        inFlight=false;token++;disconnect();
         if(had){
             recoveries++;checkingRecovery=true;consecutiveErrors=0;
             if(++systemRetries>2){
@@ -138,10 +178,18 @@ public class ScanService extends Service {
                 return;
             }
         }else if(++connectionFailures>=3){end("Oynatıcı bağlantısı kurulamadı."+counters());return;}
-        update(reason+" | "+index+"/"+total+counters());
+        update(reason+" | "+index+"/"+total+counters()+recoveryDiagnosis);
         handler.postDelayed(this::connect,1500);
     }
     private boolean receive(Message msg){
+        if(msg.what==PlayerService.PHASE){
+            if(running&&inFlight&&msg.arg1==token){
+                changeDiagnosis(msg.getData().getString("phase","Oynatıcı"));
+                // Only the existing UI status is updated. No extra notification or DB writes.
+                status="Test: "+currentName+" | "+(index+1)+"/"+total+counters()+diagnosis();
+            }
+            return true;
+        }
         if(msg.what!=PlayerService.RESULT)return false;
         if(!running||!inFlight||msg.arg1!=token)return true;
         Bundle data=msg.getData();String result=data.getString("result", "error");
@@ -222,6 +270,7 @@ public class ScanService extends Service {
     }
     private void begin(){
         if(destroyed||!running)return;
+        diagnosticStartedAt=diagnosticPhaseAt=0;diagnosticPhase=diagnosticPrevious="";
         token++;disconnect();inFlight=false;recoveries=connectionFailures=consecutiveErrors=0;checkingRecovery=false;lastDetail=lastSaveError="";
         closeStore();passed.clear();bestUrl.clear();bestQuality.clear();retryCount=dirtyCount=systemRetries=0;currentUrl=currentName=null;dirty=false;lastSavedAt=SystemClock.elapsedRealtime();nextExportAttemptAt=0;exportFailureStreak=0;index=0;duplicates=systemDeferred=legacyPassed=unverified=0;failed=lowQuality=stalled=timedOut=saveErrors=0;exportUri=null;exportPublished=false;exportRecreated=false;mergedFinalOnly=false;exportName="DILEKCI_BASARILI_SIKI_"+System.currentTimeMillis()+".m3u";
         try {
@@ -280,13 +329,15 @@ public class ScanService extends Service {
     private void playCurrent(){
         if(!running||destroyed||inFlight||remote==null||currentUrl==null)return;
         inFlight=true;int t=++token;
-        update("Test: "+currentName+" | "+(index+1)+"/"+total+counters());
+        startDiagnosis();
+        update("Test: "+currentName+" | "+(index+1)+"/"+total+counters()+diagnosis());
         Message m=Message.obtain(null,PlayerService.PLAY);m.arg1=t;m.replyTo=replies;
         Bundle b=new Bundle();b.putString("url",currentUrl);Surface p=surface;b.putParcelable("surface",p!=null&&p.isValid()?p:null);m.setData(b);
         handler.removeCallbacks(deadline);handler.postDelayed(deadline,120000);
         try{remote.send(m);}catch(Exception e){recover("Oynatıcı bağlantısı kesildi");}
     }
     private void finish(String result,int width,int height){
+        closeDiagnosis(result);
         handler.removeCallbacks(deadline);inFlight=false;token++;
         try{store.complete(currentId,result,width,height);}catch(Exception e){end("SQLite kayıt hatası; kanal beklemede."+counters());return;}
         recordResult(result,width,height,currentUrl,currentName);
