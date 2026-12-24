@@ -173,7 +173,7 @@ public class ScanService extends Service {
     private String counters(){return " | Sıkı test başarılı: "+passed.size()+" | Eski test: "+legacyPassed+" | Doğrulanamadı: "+unverified+" | Hata: "+failed+" | Tekrarlanan: "+duplicates+" | Düşük kalite: "+lowQuality+" | Takılan: "+stalled+" | Zaman aşımı: "+timedOut+" | Sistem hatası: "+systemDeferred+" | Kayıt hatası: "+saveErrors+" | Kurtarma: "+recoveries+(lastDetail.isEmpty()?"":" | Oynatıcı: "+lastDetail)+(lastSaveError.isEmpty()?"":" | Kayıt: "+lastSaveError);}
     private Uri exportUri;
     private String exportName;
-    private boolean exportPublished, exportRecreated;
+    private boolean exportPublished, exportRecreated, mergedFinalOnly;
     public static void setPreview(Surface s){
         surface=s;ScanService service=instance;
         if(service!=null&&service.handler!=null)service.handler.post(service::sendPreview);
@@ -223,7 +223,7 @@ public class ScanService extends Service {
     private void begin(){
         if(destroyed||!running)return;
         token++;disconnect();inFlight=false;recoveries=connectionFailures=consecutiveErrors=0;checkingRecovery=false;lastDetail=lastSaveError="";
-        closeStore();passed.clear();bestUrl.clear();bestQuality.clear();retryCount=dirtyCount=systemRetries=0;currentUrl=currentName=null;dirty=false;lastSavedAt=SystemClock.elapsedRealtime();nextExportAttemptAt=0;exportFailureStreak=0;index=0;duplicates=systemDeferred=legacyPassed=unverified=0;failed=lowQuality=stalled=timedOut=saveErrors=0;exportUri=null;exportPublished=false;exportRecreated=false;exportName="DILEKCI_BASARILI_SIKI_"+System.currentTimeMillis()+".m3u";
+        closeStore();passed.clear();bestUrl.clear();bestQuality.clear();retryCount=dirtyCount=systemRetries=0;currentUrl=currentName=null;dirty=false;lastSavedAt=SystemClock.elapsedRealtime();nextExportAttemptAt=0;exportFailureStreak=0;index=0;duplicates=systemDeferred=legacyPassed=unverified=0;failed=lowQuality=stalled=timedOut=saveErrors=0;exportUri=null;exportPublished=false;exportRecreated=false;mergedFinalOnly=false;exportName="DILEKCI_BASARILI_SIKI_"+System.currentTimeMillis()+".m3u";
         try {
             store=new ScanStore(this);
             synchronized(QUEUE_LOCK){
@@ -247,6 +247,14 @@ public class ScanService extends Service {
             try(Cursor c=store.progress()){
                 if(!c.moveToFirst()) throw new IOException("Tarama kaydı yok");
                 total=c.getInt(0);index=c.getInt(1);
+            }
+            try(Cursor c=store.mergeOutput()){
+                if(c.moveToFirst()){
+                    mergedFinalOnly=true;exportName=c.getString(0);
+                    String oldUri=c.getString(1);
+                    exportUri=oldUri==null?null:Uri.parse(oldUri);
+                    exportPublished=c.getInt(2)!=0;
+                }
             }
             try(Cursor c=store.results()){
                 while(c.moveToNext()) recordResult(c.getString(3),c.getInt(4),c.getInt(5),c.getString(1),c.getString(2));
@@ -305,7 +313,7 @@ public class ScanService extends Service {
         }else{failed++;if("low".equals(result))lowQuality++;if("stalled".equals(result))stalled++;if("timeout".equals(result))timedOut++;}
     }
     private void maybeFlushResults(){
-        if(!dirty)return;
+        if(mergedFinalOnly||!dirty)return;
         long now=SystemClock.elapsedRealtime();
         if(now<nextExportAttemptAt)return;
         // SQLite is committed for every channel; only the full M3U snapshot is batched.
@@ -330,11 +338,11 @@ public class ScanService extends Service {
                 // A completed job stays closed; the next waiting batch starts a fresh job.
                 handler.post(this::begin);return;
             }
-            end("Bitti: "+index+"/"+total+(passed.isEmpty()?" | Sıkı test geçen kayıt yok; M3U oluşturulmadı.":"")+counters(),false);
+            end("Bitti: "+index+"/"+total+(passed.isEmpty()?" | Sıkı test geçen kayıt yok; M3U oluşturulmadı.":mergedFinalOnly?" | Tek sonuç M3U: "+exportName:"")+counters(),false);
         }
     }
     private void flushResults(boolean force){
-        if(!dirty)return;
+        if(!dirty||(mergedFinalOnly&&index<total))return;
         if(!force&&SystemClock.elapsedRealtime()<nextExportAttemptAt)return;
         try{
             save();dirty=false;dirtyCount=0;lastSavedAt=SystemClock.elapsedRealtime();
@@ -348,6 +356,7 @@ public class ScanService extends Service {
     }
     private void save()throws IOException{
         if(Build.VERSION.SDK_INT>=29){
+            if(mergedFinalOnly){saveMergedToDownloads();return;}
             try{saveToDownloads();}
             catch(FileNotFoundException e){
                 // If a previously visible export vanished, recover once without deleting any files.
@@ -366,6 +375,46 @@ public class ScanService extends Service {
             try{out=target.startWrite();writePassed(out);target.finishWrite(out);out=null;}
             catch(IOException|RuntimeException e){if(out!=null)target.failWrite(out);throw e;}
         }
+    }
+    /** A merge job has one durable output identity, including across process restarts. */
+    private void saveMergedToDownloads()throws IOException{
+        ContentResolver resolver=getContentResolver();
+        if(exportUri==null){
+            Uri collection=android.provider.MediaStore.Downloads.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY);
+            // Recover a row created just before a process interruption, rather than creating a duplicate.
+            Uri includePending=android.provider.MediaStore.setIncludePending(collection);
+            try(Cursor found=resolver.query(includePending,new String[]{android.provider.MediaStore.MediaColumns._ID},
+                    android.provider.MediaStore.MediaColumns.DISPLAY_NAME+"=? AND "+android.provider.MediaStore.MediaColumns.RELATIVE_PATH+"=?",
+                    new String[]{exportName,Environment.DIRECTORY_DOWNLOADS+"/"},null)){
+                if(found==null)throw new IOException("Sonuç dosyası sorgulanamadı");
+                if(found.moveToFirst()){
+                    exportUri=ContentUris.withAppendedId(collection,found.getLong(0));
+                    if(found.moveToNext()){exportUri=null;throw new IOException("Birden çok aynı sonuç kaydı bulundu");}
+                }
+            }
+            if(exportUri==null){
+                ContentValues values=new ContentValues();
+                values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,exportName);
+                values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"audio/x-mpegurl");
+                values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,Environment.DIRECTORY_DOWNLOADS+"/");
+                values.put(android.provider.MediaStore.MediaColumns.IS_PENDING,1);
+                exportUri=resolver.insert(collection,values);
+                if(exportUri==null)throw new IOException("Sonuç dosyası oluşturulamadı");
+            }
+        }
+        // Persist before touching the stream. If a known output is inaccessible, report and retry
+        // that same output; never create another file with a new name.
+        store.rememberMergeOutput(exportUri.toString(),exportPublished);
+        OutputStream opened=resolver.openOutputStream(exportUri,"wt");
+        if(opened==null)throw new IOException("Sonuç dosyası açılamadı");
+        try(OutputStream out=opened){writePassed(out);}
+        if(!exportPublished){
+            ContentValues ready=new ContentValues();
+            ready.put(android.provider.MediaStore.MediaColumns.IS_PENDING,0);
+            if(resolver.update(exportUri,ready,null,null)!=1)throw new IOException("Sonuç yayımlanamadı");
+            exportPublished=true;
+        }
+        store.rememberMergeOutput(exportUri.toString(),true);
     }
     private void saveToDownloads()throws IOException{
         ContentResolver resolver=getContentResolver();
@@ -403,7 +452,7 @@ public class ScanService extends Service {
     private void end(String s,boolean flushOnExit){
         running=false;token++;inFlight=false;handler.removeCallbacksAndMessages(null);
         if(flushOnExit)flushResults(true);
-        if(dirty)s+=" | Son kayıt başarısız: "+lastSaveError;
+        if(dirty&&(!mergedFinalOnly||index>=total))s+=" | Son kayıt başarısız: "+lastSaveError;
         if(remote!=null)try{remote.send(Message.obtain(null,PlayerService.STOP));}catch(Exception ignored){}
         disconnect();closeStore();passed.clear();bestUrl.clear();bestQuality.clear();currentUrl=null;currentName=null;status=s;
         synchronized(QUEUE_LOCK){
