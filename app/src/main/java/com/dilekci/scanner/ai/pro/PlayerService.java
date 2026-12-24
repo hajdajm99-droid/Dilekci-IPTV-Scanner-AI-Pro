@@ -36,6 +36,10 @@ public class PlayerService extends Service {
     private int startPosition, lastPosition, frameCount, surfaceVersion;
     private int[] lastPixels;
     private static final long STABLE_MS = 60000L;
+    private static final int MAX_STARTUP_RETRIES = 3;
+    private static final long STARTUP_RETRY_LIMIT_MS = 30000L;
+    private long startupStartedAt;
+    private int startupRetries;
     private static final int PIXEL_COUNT = 24 * 16;
     private String errorDetail = "";
     private final Object timerTag = new Object();
@@ -200,6 +204,8 @@ public class PlayerService extends Service {
         errorDetail = "";
         frameRendered = buffering = windowStarted = false;
         stableSince = lastVisualChange = 0L;
+        startupStartedAt = SystemClock.elapsedRealtime();
+        startupRetries = 0;
         startPosition = lastPosition = frameCount = 0;
         lastPixels = null;
         surfaceVersion++;
@@ -313,6 +319,8 @@ public class PlayerService extends Service {
                             if (!active || g != generation) return;
                             if (version != surfaceVersion) { sample(g); return; }
                             if (result != PixelCopy.SUCCESS) {
+                                if ((result == PixelCopy.ERROR_SOURCE_NO_DATA || result == PixelCopy.ERROR_TIMEOUT)
+                                        && retryStartup(g, "PixelCopy " + result)) return;
                                 finishWithDetail(g, "unverified", width, height, "Doğrulama: PixelCopy hata kodu " + result);
                                 return;
                             }
@@ -331,6 +339,7 @@ public class PlayerService extends Service {
                                 }
                             }
                             if (bright < PIXEL_COUNT / 20) {
+                                if (retryStartup(g, "ilk görüntü karanlık")) return;
                                 finishWithDetail(g, "unverified", width, height, "Doğrulama: karanlık görüntü (" + bright + "/" + PIXEL_COUNT + " piksel)");
                                 return;
                             }
@@ -375,6 +384,20 @@ public class PlayerService extends Service {
                 finish(g, "error", 0, 0);
             }
         }, timerTag, SystemClock.uptimeMillis() + 2000);
+    }
+
+    // Only retry temporary initial capture failures, never during the strict window.
+    private boolean retryStartup(int g, String reason) {
+        if (!active || g != generation || windowStarted
+                || startupRetries >= MAX_STARTUP_RETRIES
+                || SystemClock.elapsedRealtime() - startupStartedAt + 2000L > STARTUP_RETRY_LIMIT_MS) {
+            return false;
+        }
+        startupRetries++;
+        reportPhase("Başlangıç görüntüsü yeniden bekleniyor (" + startupRetries
+                + "/" + MAX_STARTUP_RETRIES + "): " + reason);
+        sample(g);
+        return true;
     }
 
     // Record a diagnostic reason without changing the existing classification.
