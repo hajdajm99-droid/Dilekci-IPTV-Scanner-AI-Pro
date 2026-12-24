@@ -167,7 +167,7 @@ public class MainActivity extends Activity {
         Button local = new Button(this); local.setText("DOSYADAN YÜKLE (M3U / M3U8 / TXT / ZIP / RAR)"); addFixedButton(layout,local);
         local.setOnClickListener(v -> { Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT); pick.setType("*/*"); pick.addCategory(Intent.CATEGORY_OPENABLE); pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true); startActivityForResult(pick,61); });
         Button scan=new Button(this); scan.setText("KALİTE TESTİNİ BAŞLAT"); addFixedButton(layout,scan);
-        scan.setOnClickListener(v -> new android.app.AlertDialog.Builder(this).setTitle("Yayın izni").setMessage("Yalnızca erişim ve test izniniz olan yayınları tarayın. Katalog kaydı tek başına izin kanıtı değildir.").setNegativeButton("İptal",null).setPositiveButton("Başlat",(d,w)->startScan()).show());
+        scan.setOnClickListener(v -> chooseScanMode());
         Button stop=new Button(this); stop.setText("TARAMAYI DURDUR"); addFixedButton(layout,stop); stop.setOnClickListener(v -> {stopScan();});
         Button merge=new Button(this); merge.setText("SEÇİLENLERİ BİRLEŞTİR"); addFixedButton(layout,merge); merge.setOnClickListener(v->mergeFolders());
         Button delete=new Button(this); delete.setText("SEÇİLENLERİ SİL"); addFixedButton(layout,delete); delete.setOnClickListener(v->deleteFolders());
@@ -322,11 +322,31 @@ public class MainActivity extends Activity {
             return found;
         }
     }
-    private void startScan(){
+    private void chooseScanMode(){
+        StringBuilder labels=new StringBuilder();
+        long count=0;int lists=0;
+        for(String id:selected){
+            Map<String,String> entries=saved.get(id);
+            if(entries==null)continue;
+            count+=entries.size();lists++;
+            if(lists<=5)labels.append("\n• ").append(id).append(" (").append(entries.size()).append(")");
+        }
+        if(lists>5)labels.append("\n+ ").append(lists-5).append(" liste");
+        String message="Yalnızca erişim ve test izniniz olan, yaşa uygun yayınları tarayın.\n\nSeçili liste: "+lists+" | Kanal: "+count+labels+
+            "\n\nYeni tarama seçili listeleri kuyruğa ekler. Devam et yalnızca kayıtlı bekleyen taramayı çalıştırır.";
+        android.app.AlertDialog.Builder dialog=new android.app.AlertDialog.Builder(this)
+            .setTitle("Tarama seçimi").setMessage(message).setNegativeButton("İptal",null)
+            .setNeutralButton("Bekleyene devam et",(d,w)->startScan(true));
+        if(lists>0)dialog.setPositiveButton("Seçili listeyi tara",(d,w)->startScan(false));
+        dialog.show();
+    }
+    private void startScan(){startScan(false);}
+    private void startScan(boolean resumeOnly){
         if(preparingScan){result.setText("Liste hazırlanıyor; lütfen bekleyin.");return;}
         if(!visible){status.setText("Taramayı başlatmak için uygulamayı açın.");return;}
         if(!storageOK){result.setText("Kayıtlar okunamadı.");return;}
-        ArrayList<Map<String,String>> sources=new ArrayList<>();for(String id:selected)if(saved.containsKey(id))sources.add(saved.get(id));
+        ArrayList<Map<String,String>> sources=new ArrayList<>();if(!resumeOnly)for(String id:selected)if(saved.containsKey(id))sources.add(saved.get(id));
+        if(!resumeOnly&&sources.isEmpty()){result.setText("Önce taranacak listeyi seçin veya bekleyen taramaya devam edin.");return;}
         preparingScan=true;result.setText("Tarama kuyruğu hazırlanıyor...");
         if(!sources.isEmpty())synchronized(ScanService.QUEUE_LOCK){ScanService.queueBuilders++;}
         new Thread(()->{
@@ -363,7 +383,7 @@ public class MainActivity extends Activity {
                 preparingScan=false;if(isDestroyed()||isFinishing())return;
                 if(failure!=null){result.setText(failure);return;}
                 if(!visible){result.setText("Liste kuyruğa kaydedildi; uygulamayı açıp taramayı başlatın.");return;}
-                result.setText(accepted>0?"Kuyruğa hazır: "+accepted+" | Geçersiz: "+rejected:"Yarım kalan tarama devam ettiriliyor.");
+                result.setText(accepted>0?"Kuyruğa hazır: "+accepted+" | Geçersiz: "+rejected:"Bekleyen tarama veya kayıt işlemi devam ettiriliyor.");
                 try{Intent i=new Intent(this,ScanService.class).setAction(ScanService.START);if(android.os.Build.VERSION.SDK_INT>=26)startForegroundService(i);else startService(i);}
                 catch(Exception e){result.append("\nServis başlatılamadı; bekleyen kuyruk korundu.");}
             });
