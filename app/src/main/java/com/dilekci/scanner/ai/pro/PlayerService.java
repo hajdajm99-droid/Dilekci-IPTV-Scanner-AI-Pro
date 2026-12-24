@@ -159,7 +159,7 @@ public class PlayerService extends Service {
                 if (incoming != null && incoming != old) incoming.release();
             } catch (Exception ignored) {}
             reportPhase("Önizleme yüzeyi değişti");
-            finish(generation, "unverified", 0, 0);
+            finishWithDetail(generation, "unverified", 0, 0, "Doğrulama: önizleme yüzeyi değişti");
             return;
         }
 
@@ -265,7 +265,8 @@ public class PlayerService extends Service {
             player.prepareAsync();
 
             handler.postAtTime(() ->
-                finish(g, frameRendered ? "unverified" : "timeout", 0, 0), timerTag,
+                finishWithDetail(g, frameRendered ? "unverified" : "timeout", 0, 0,
+                    frameRendered ? "Doğrulama: 95 sn içinde tamamlanmadı" : "Zaman aşımı: ilk görüntü oluşmadı"), timerTag,
                 SystemClock.uptimeMillis() + 95000);
 
         } catch (Exception e) {
@@ -290,12 +291,14 @@ public class PlayerService extends Service {
                     return;
                 }
                 if (height < 720 || width <= 0) {
-                    if (windowStarted) finish(g, "unverified", width, height);
+                    if (windowStarted) finishWithDetail(g, "unverified", width, height, "Doğrulama: görüntü boyutu geçersiz (" + width + "x" + height + ")");
                     else sample(g);
                     return;
                 }
                 if (Build.VERSION.SDK_INT < 24 || preview == null || !preview.isValid()) {
-                    finish(g, "unverified", width, height);
+                    finishWithDetail(g, "unverified", width, height,
+                        Build.VERSION.SDK_INT < 24 ? "Doğrulama: PixelCopy desteklenmiyor" :
+                        preview == null ? "Doğrulama: önizleme yüzeyi yok" : "Doğrulama: önizleme yüzeyi geçersiz");
                     return;
                 }
                 if (windowStarted && pos <= lastPosition) {
@@ -310,7 +313,7 @@ public class PlayerService extends Service {
                             if (!active || g != generation) return;
                             if (version != surfaceVersion) { sample(g); return; }
                             if (result != PixelCopy.SUCCESS) {
-                                finish(g, "unverified", width, height);
+                                finishWithDetail(g, "unverified", width, height, "Doğrulama: PixelCopy hata kodu " + result);
                                 return;
                             }
                             int[] pixels = new int[PIXEL_COUNT];
@@ -328,7 +331,7 @@ public class PlayerService extends Service {
                                 }
                             }
                             if (bright < PIXEL_COUNT / 20) {
-                                finish(g, "unverified", width, height);
+                                finishWithDetail(g, "unverified", width, height, "Doğrulama: karanlık görüntü (" + bright + "/" + PIXEL_COUNT + " piksel)");
                                 return;
                             }
                             long now = SystemClock.elapsedRealtime();
@@ -341,7 +344,7 @@ public class PlayerService extends Service {
                                 lastVisualChange = now;
                             }
                             if (now - lastVisualChange >= 6000L) {
-                                finish(g, "unverified", width, height);
+                                finishWithDetail(g, "unverified", width, height, "Doğrulama: 6 sn yeterli görüntü değişimi yok");
                                 return;
                             }
                             frameCount++;
@@ -358,20 +361,27 @@ public class PlayerService extends Service {
                             }
                             sample(g);
                         } catch (RuntimeException ex) {
-                            if (active && g == generation) finish(g, "unverified", width, height);
+                            if (active && g == generation) finishWithDetail(g, "unverified", width, height, "Doğrulama: örnekleme hatası " + ex.getClass().getSimpleName());
                         } finally {
                             frame.recycle();
                         }
                     }, handler);
                 } catch (RuntimeException ex) {
                     frame.recycle();
-                    finish(g, "unverified", width, height);
+                    finishWithDetail(g, "unverified", width, height, "Doğrulama: PixelCopy istek hatası " + ex.getClass().getSimpleName());
                 }
             } catch (Exception e) {
                 errorDetail = (e instanceof IllegalStateException ? "SYSTEM: " : "") + e.getClass().getSimpleName();
                 finish(g, "error", 0, 0);
             }
         }, timerTag, SystemClock.uptimeMillis() + 2000);
+    }
+
+    // Record a diagnostic reason without changing the existing classification.
+    private void finishWithDetail(int g, String result, int width, int height, String detail) {
+        if (!active || g != generation) return;
+        errorDetail = detail;
+        finish(g, result, width, height);
     }
 
     private void finish(
