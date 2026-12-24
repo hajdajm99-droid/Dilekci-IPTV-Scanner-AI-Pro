@@ -10,8 +10,8 @@ import android.database.sqlite.SQLiteStatement;
 /** Private, durable scan queue. All writes should run on the scan worker. */
 public final class ScanStore extends SQLiteOpenHelper {
     public ScanStore(Context context) {
-        super(context.getApplicationContext(), "scan_progress_v7.db", null, 3);
-        // Keep the existing database; version 3 adds only archive and batch receipts.
+        super(context.getApplicationContext(), "scan_progress_v7.db", null, 4);
+        // Version 4 adds a merge-output identity; all existing tables and rows remain.
         setWriteAheadLoggingEnabled(true);
     }
     @Override public void onCreate(SQLiteDatabase db) {
@@ -19,17 +19,22 @@ public final class ScanStore extends SQLiteOpenHelper {
         db.execSQL("CREATE TABLE queue (id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, name TEXT NOT NULL, result TEXT, width INTEGER, height INTEGER)");
         db.execSQL("CREATE INDEX queue_pending_idx ON queue(result, id)");
         createHistory(db);
+        createMergeOutput(db);
     }
     private void createHistory(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE IF NOT EXISTS job_history (id INTEGER PRIMARY KEY, total INTEGER NOT NULL, done INTEGER NOT NULL, exported INTEGER NOT NULL, archived_at INTEGER NOT NULL)");
         db.execSQL("CREATE TABLE IF NOT EXISTS queue_history (job_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, url TEXT NOT NULL, name TEXT NOT NULL, result TEXT, width INTEGER, height INTEGER, PRIMARY KEY(job_id,channel_id))");
         db.execSQL("CREATE TABLE IF NOT EXISTS batch_receipts (filename TEXT PRIMARY KEY)");
     }
+    private void createMergeOutput(SQLiteDatabase db){
+        db.execSQL("CREATE TABLE IF NOT EXISTS merge_output (id INTEGER PRIMARY KEY, name TEXT NOT NULL, uri TEXT, published INTEGER NOT NULL DEFAULT 0)");
+    }
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        if (oldVersion < 1 || oldVersion > 3 || newVersion != 3)
+        if (oldVersion < 1 || oldVersion > 4 || newVersion != 4)
             throw new IllegalStateException("Unsupported scan database migration");
         if (oldVersion == 1) db.execSQL("CREATE INDEX IF NOT EXISTS queue_pending_idx ON queue(result, id)");
         if (oldVersion < 3) createHistory(db);
+        if (oldVersion < 4) createMergeOutput(db);
     }
     private boolean received(SQLiteDatabase db, java.io.File source) {
         try (Cursor c=db.rawQuery("SELECT 1 FROM batch_receipts WHERE filename=?",new String[]{source.getName()})) {
@@ -67,7 +72,7 @@ public final class ScanStore extends SQLiteOpenHelper {
         SQLiteDatabase db=getWritableDatabase();db.beginTransactionNonExclusive();
         try{
             archiveCurrent(db,true);
-            db.delete("queue",null,null);db.delete("job",null,null);
+            db.delete("queue",null,null);db.delete("job",null,null);db.delete("merge_output",null,null);
             db.setTransactionSuccessful();
         }finally{db.endTransaction();}
     }
@@ -79,6 +84,7 @@ public final class ScanStore extends SQLiteOpenHelper {
             archiveCurrent(db,fresh);
             db.delete("queue", null, null);
             db.delete("job", null, null);
+            db.delete("merge_output",null,null);
             int count = 0;
             String name = "Kanal";
             try (SQLiteStatement insert = db.compileStatement("INSERT OR IGNORE INTO queue(url,name) VALUES (?,?)");
@@ -102,6 +108,11 @@ public final class ScanStore extends SQLiteOpenHelper {
             if (count == 0) throw new java.io.IOException("Geçerli kanal yok");
             ContentValues job = new ContentValues(); job.put("id", 1); job.put("total", count);
             db.insertOrThrow("job", null, job);
+            if(source.getName().startsWith("scan_new_")&&source.getName().contains("_merge_")){
+                ContentValues output=new ContentValues();output.put("id",1);
+                output.put("name","DILEKCI_BIRLESTIRILMIS_SONUC_"+System.currentTimeMillis()+"_"+java.util.UUID.randomUUID()+".m3u");
+                db.insertOrThrow("merge_output",null,output);
+            }
             receipt(db,source);
             db.setTransactionSuccessful();
             return count;
@@ -136,6 +147,14 @@ public final class ScanStore extends SQLiteOpenHelper {
             receipt(db,source);
             db.setTransactionSuccessful();return added;
         }finally{db.endTransaction();}
+    }
+    public Cursor mergeOutput(){
+        return getReadableDatabase().rawQuery("SELECT name,uri,published FROM merge_output WHERE id=1",null);
+    }
+    public void rememberMergeOutput(String uri,boolean published){
+        ContentValues row=new ContentValues();row.put("uri",uri);row.put("published",published?1:0);
+        if(getWritableDatabase().update("merge_output",row,"id=1",null)!=1)
+            throw new IllegalStateException("Birleştirilmiş sonuç kaydı bulunamadı");
     }
     public Cursor allChannels(){return getReadableDatabase().rawQuery("SELECT url,name FROM queue ORDER BY id",null);}
     public Cursor nextChannel() {
