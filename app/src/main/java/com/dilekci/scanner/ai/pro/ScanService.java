@@ -12,6 +12,7 @@ import java.nio.charset.StandardCharsets;
 
 public class ScanService extends Service {
     public static final String STOP="com.dilekci.scanner.ai.pro.STOP";
+    public static final String CANCEL="com.dilekci.scanner.ai.pro.CANCEL";
     public static final String START="com.dilekci.scanner.ai.pro.START";
     public static volatile String status="Tarama bekleniyor";
     public static volatile boolean running=false;
@@ -20,10 +21,51 @@ public class ScanService extends Service {
     public static final Object QUEUE_LOCK=new Object();
     // Prevent finishing a job while an approved batch is being prepared in this process.
     public static int queueBuilders=0; // Access only under QUEUE_LOCK.
-    public static File[] waitingFiles(Context context){
-        File[] files=context.getFilesDir().listFiles((dir,name)->name.startsWith("scan_wait_")&&name.endsWith(".m3u"));
+    private static File[] batchFiles(Context context,String prefix){
+        File[] files=context.getFilesDir().listFiles((dir,name)->name.startsWith(prefix)&&name.endsWith(".m3u"));
         if(files==null)return new File[0];
         Arrays.sort(files,Comparator.comparing(File::getName));return files;
+    }
+    public static File[] waitingFiles(Context context){return batchFiles(context,"scan_wait_");}
+    public static File[] freshFiles(Context context){return batchFiles(context,"scan_new_");}
+    private void hold(File file)throws IOException{
+        File target=new File(getFilesDir(),"scan_held_"+UUID.randomUUID()+"_"+file.getName());
+        if(!file.renameTo(target))throw new IOException("Eski kuyruk arşivlenemedi.");
+    }
+    private void holdOtherBatches(File keep)throws IOException{
+        for(File file:waitingFiles(this)){
+            if(store.wasReceived(file))consumeWaiting(file);else hold(file);
+        }
+        for(File file:freshFiles(this)){
+            if(file.equals(keep))continue;
+            if(store.wasReceived(file))consumeWaiting(file);else hold(file);
+        }
+    }
+    private File pendingFresh(){
+        File latest=null;
+        for(File file:freshFiles(this)){
+            if(store.wasReceived(file))consumeWaiting(file);else latest=file;
+        }
+        return latest;
+    }
+    private void resetPlayback(){
+        token++;inFlight=false;
+        handler.removeCallbacksAndMessages(null);
+        if(remote!=null)try{remote.send(Message.obtain(null,PlayerService.STOP));}catch(Exception ignored){}
+        disconnect();
+    }
+    private void cancelOldQueue(){
+        try{
+            synchronized(QUEUE_LOCK){
+                if(queueBuilders>0){handler.postDelayed(this::cancelOldQueue,500);return;}
+                resetPlayback();
+                if(store==null)store=new ScanStore(this);
+                holdOtherBatches(null);
+                store.cancelQueue();
+            }
+            dirty=false;dirtyCount=0;
+            end("Eski kuyruk iptal edildi; SQLite sonuçları arşivlendi.",false);
+        }catch(Exception e){end("Kuyruk iptal edilemedi; kayıtlar korundu.",false);}
     }
     private void consumeWaiting(File file){
         // An atomic receipt already exists; a filesystem cleanup failure must not replay a batch.
@@ -154,7 +196,7 @@ public class ScanService extends Service {
     private void update(String s){status=s;getSystemService(NotificationManager.class).notify(71,notification());}
     @Override public int onStartCommand(Intent intent,int flags,int id){
         final String action=intent==null?STOP:intent.getAction();
-        if(!START.equals(action)&&!STOP.equals(action))return START_NOT_STICKY;
+        if(!START.equals(action)&&!STOP.equals(action)&&!CANCEL.equals(action))return START_NOT_STICKY;
         synchronized(QUEUE_LOCK){
             if(START.equals(action))startForeground(71,notification());
             // Serialize commands separately from playback callbacks. end() must not erase a newer START.
@@ -162,8 +204,12 @@ public class ScanService extends Service {
                 if(destroyed)return;
                 handledStartId=id;
                 if(STOP.equals(action)){end("Tarama durduruldu."+counters());return;}
+                if(CANCEL.equals(action)){cancelOldQueue();return;}
                 if(running&&store!=null){
                     try{
+                        if(pendingFresh()!=null){
+                            resetPlayback();flushResults(true);begin();return;
+                        }
                         appendWaiting();
                         update("Kuyruk güncellendi | "+index+"/"+total+counters());
                     }catch(Exception e){end("Bekleyen kuyruk işlenemedi; kayıtlar korundu."+counters());}
@@ -180,6 +226,14 @@ public class ScanService extends Service {
         closeStore();passed.clear();bestUrl.clear();bestQuality.clear();retryCount=dirtyCount=systemRetries=0;currentUrl=currentName=null;dirty=false;lastSavedAt=SystemClock.elapsedRealtime();nextExportAttemptAt=0;exportFailureStreak=0;index=0;duplicates=systemDeferred=legacyPassed=unverified=0;failed=lowQuality=stalled=timedOut=saveErrors=0;exportUri=null;exportPublished=false;exportRecreated=false;exportName="DILEKCI_BASARILI_SIKI_"+System.currentTimeMillis()+".m3u";
         try {
             store=new ScanStore(this);
+            synchronized(QUEUE_LOCK){
+                File fresh=pendingFresh();
+                if(fresh!=null){
+                    holdOtherBatches(fresh);
+                    store.startFreshQueue(fresh);
+                    consumeWaiting(fresh);
+                }
+            }
             if(!store.hasPending()){
                 boolean started=false;
                 for(File file:waitingFiles(this)){
@@ -272,7 +326,7 @@ public class ScanService extends Service {
         synchronized(QUEUE_LOCK){
             if(queueBuilders>0){handler.postDelayed(this::completeJob,500);return;}
             try{store.markExported();}catch(Exception e){end("SQLite dışa aktarma işareti kaydedilemedi."+counters(),false);return;}
-            if(hasWaitingWork()){
+            if(pendingFresh()!=null||hasWaitingWork()){
                 // A completed job stays closed; the next waiting batch starts a fresh job.
                 handler.post(this::begin);return;
             }
