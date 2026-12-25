@@ -714,8 +714,11 @@ public class MainActivity extends Activity {
             }).show();
     }
     private JSONObject aiRequest(String path,JSONObject payload,String key) throws Exception {
+        return aiRequest(path,payload,key,20000);
+    }
+    private JSONObject aiRequest(String path,JSONObject payload,String key,int readTimeoutMs) throws Exception {
         java.net.HttpURLConnection c=(java.net.HttpURLConnection)new URL(AI_BASE+path).openConnection(java.net.Proxy.NO_PROXY);
-        c.setInstanceFollowRedirects(false);c.setConnectTimeout(3500);c.setReadTimeout(20000);c.setUseCaches(false);
+        c.setInstanceFollowRedirects(false);c.setConnectTimeout(3500);c.setReadTimeout(readTimeoutMs);c.setUseCaches(false);
         c.setRequestProperty("Authorization","Bearer "+key);
         try{
             if(payload!=null){c.setRequestMethod("POST");c.setDoOutput(true);c.setRequestProperty("Content-Type","application/json");try(OutputStream out=c.getOutputStream()){out.write(payload.toString().getBytes(StandardCharsets.UTF_8));}}
@@ -1312,10 +1315,10 @@ public class MainActivity extends Activity {
         for(Map.Entry<String,Integer> item:counts.entrySet())numeric.put(item.getKey(),item.getValue());
         JSONArray messages=new JSONArray();
         messages.put(new JSONObject().put("role","system").put("content",
-            "Yalnızca verilen tarama sayılarıyla Türkçe, kısa ve okunabilir teknik bir değerlendirme hazırla. Sonuç, olası nedenler ve güvenli kontrol önerileri ver. RAM, ağ, SQLite arızası veya kaynak durumunu ölçülmüş gerçek gibi sunma. Eksik veriyi açıkça belirt. Kanal adresi, dış bağlantı, hesap bilgisi, sistem komutu veya otomatik işlem isteme. En fazla 5 kısa madde."));
+            "Yalnızca verilen tarama sayılarıyla Türkçe, kısa ve okunabilir teknik bir değerlendirme hazırla. Sonuç, olası nedenler ve güvenli kontrol önerileri ver. RAM, ağ, SQLite arızası veya kaynak durumunu ölçülmüş gerçek gibi sunma. Eksik veriyi açıkça belirt. Kanal adresi, dış bağlantı, hesap bilgisi, sistem komutu veya otomatik işlem isteme. En fazla 3 kısa madde."));
         messages.put(new JSONObject().put("role","user").put("content",numeric.toString()));
-        JSONObject payload=new JSONObject().put("model",model).put("messages",messages).put("temperature",0.2).put("max_tokens",200).put("stream",false);
-        String answer=aiRequest("/v1/chat/completions",payload,key).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content").trim();
+        JSONObject payload=new JSONObject().put("model",model).put("messages",messages).put("temperature",0.2).put("max_tokens",120).put("stream",false);
+        String answer=aiRequest("/v1/chat/completions",payload,key,180000).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content").trim();
         if(answer.isEmpty())throw new IOException("Boş AI yanıtı");
         return answer.length()>4000?answer.substring(0,4000):answer;
     }
