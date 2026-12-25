@@ -90,6 +90,25 @@ public final class ScanStore extends SQLiteOpenHelper {
             db.setTransactionSuccessful();
         }finally{db.endTransaction();}
     }
+    private static final class PlaylistEntry {
+        String name="Kanal", country=null, category=null;
+        void read(String line){
+            boolean quoted=false; int comma=-1;
+            for(int i=0;i<line.length();i++){char ch=line.charAt(i);if(ch=='"')quoted=!quoted;else if(ch==','&&!quoted){comma=i;break;}}
+            name=comma<0?"Kanal":line.substring(comma+1).trim();
+            String header=comma<0?line:line.substring(0,comma);
+            country=attribute(header,"tvg-country");category=attribute(header,"group-title");
+        }
+        private static String attribute(String header,String key){
+            java.util.regex.Matcher m=java.util.regex.Pattern.compile("(?:^|\\s)"+key+"\\s*=\\s*\"([^\"]*)\"",java.util.regex.Pattern.CASE_INSENSITIVE).matcher(header);
+            if(!m.find())return null;String value=m.group(1).trim();return value.isEmpty()?null:value;
+        }
+        void bind(SQLiteStatement insert,String url){
+            insert.bindString(1,url);insert.bindString(2,name.isEmpty()?"Kanal":name);
+            if(country==null)insert.bindNull(3);else insert.bindString(3,country);
+            if(category==null)insert.bindNull(4);else insert.bindString(4,category);
+        }
+    }
     private int replaceQueue(java.io.File source,boolean fresh) throws java.io.IOException {
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransactionNonExclusive();
@@ -100,22 +119,20 @@ public final class ScanStore extends SQLiteOpenHelper {
             db.delete("job", null, null);
             db.delete("merge_output",null,null);
             int count = 0;
-            String name = "Kanal";
-            try (SQLiteStatement insert = db.compileStatement("INSERT OR IGNORE INTO queue(url,name) VALUES (?,?)");
+            PlaylistEntry entry = new PlaylistEntry();
+            try (SQLiteStatement insert = db.compileStatement("INSERT OR IGNORE INTO queue(url,name,country,category) VALUES (?,?,?,?)");
                  java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.InputStreamReader(new java.io.FileInputStream(source), java.nio.charset.StandardCharsets.UTF_8), 32768)) {
                 String line;
                 while ((line = reader.readLine()) != null) {
                     line = line.replace("\uFEFF", "").trim();
                     if (line.startsWith("#EXTINF")) {
-                        int comma = line.indexOf(',');
-                        name = comma < 0 ? "Kanal" : line.substring(comma + 1).trim();
+                        entry.read(line);
                     } else if (line.startsWith("https://") || line.startsWith("http://")) {
-                        insert.bindString(1, line);
-                        insert.bindString(2, name.isEmpty() ? "Kanal" : name);
+                        entry.bind(insert,line);
                         if (insert.executeInsert() != -1) {
                             if (++count > 50000) throw new java.io.IOException("En fazla 50.000 kanal");
                         }
-                        name = "Kanal";
+                        entry = new PlaylistEntry();
                     }
                 }
             }
@@ -143,17 +160,17 @@ public final class ScanStore extends SQLiteOpenHelper {
                 if(!cursor.moveToFirst())return -1;
                 total=cursor.getInt(0);
             }
-            int added=0;String name="Kanal";
-            try(SQLiteStatement insert=db.compileStatement("INSERT OR IGNORE INTO queue(url,name) VALUES (?,?)");
+            int added=0;PlaylistEntry entry=new PlaylistEntry();
+            try(SQLiteStatement insert=db.compileStatement("INSERT OR IGNORE INTO queue(url,name,country,category) VALUES (?,?,?,?)");
                 java.io.BufferedReader reader=new java.io.BufferedReader(new java.io.InputStreamReader(new java.io.FileInputStream(source),java.nio.charset.StandardCharsets.UTF_8),32768)){
                 String line;
                 while((line=reader.readLine())!=null){
                     line=line.replace("\uFEFF","").trim();
-                    if(line.startsWith("#EXTINF")){int comma=line.indexOf(',');name=comma<0?"Kanal":line.substring(comma+1).trim();}
+                    if(line.startsWith("#EXTINF")){entry.read(line);}
                     else if(line.startsWith("https://")||line.startsWith("http://")){
-                        insert.bindString(1,line);insert.bindString(2,name.isEmpty()?"Kanal":name);
+                        entry.bind(insert,line);
                         if(insert.executeInsert()!=-1&&total+(++added)>50000)return -1;
-                        name="Kanal";
+                        entry=new PlaylistEntry();
                     }
                 }
             }
@@ -170,9 +187,9 @@ public final class ScanStore extends SQLiteOpenHelper {
         if(getWritableDatabase().update("merge_output",row,"id=1",null)!=1)
             throw new IllegalStateException("Birleştirilmiş sonuç kaydı bulunamadı");
     }
-    public Cursor allChannels(){return getReadableDatabase().rawQuery("SELECT url,name FROM queue ORDER BY id",null);}
+    public Cursor allChannels(){return getReadableDatabase().rawQuery("SELECT url,name,country,category FROM queue ORDER BY id",null);}
     public Cursor nextChannel() {
-        return getReadableDatabase().rawQuery("SELECT id,url,name FROM queue WHERE result IS NULL ORDER BY id LIMIT 1", null);
+        return getReadableDatabase().rawQuery("SELECT id,url,name,country,category FROM queue WHERE result IS NULL ORDER BY id LIMIT 1", null);
     }
     public void complete(long id, String result, int width, int height) {
         complete(id,result,width,height,null);
@@ -190,7 +207,7 @@ public final class ScanStore extends SQLiteOpenHelper {
         } finally { db.endTransaction(); }
     }
     public Cursor progress() { return getReadableDatabase().rawQuery("SELECT total,done,exported FROM job WHERE id=1", null); }
-    public Cursor results() { return getReadableDatabase().rawQuery("SELECT id,url,name,result,width,height FROM queue WHERE result IS NOT NULL ORDER BY id", null); }
+    public Cursor results() { return getReadableDatabase().rawQuery("SELECT id,url,name,result,width,height,country,category FROM queue WHERE result IS NOT NULL ORDER BY id", null); }
     public void markExported() {
         ContentValues v = new ContentValues(); v.put("exported", 1);
         if (getWritableDatabase().update("job", v, "id=1 AND done=total", null) != 1) throw new IllegalStateException("Scan incomplete");
