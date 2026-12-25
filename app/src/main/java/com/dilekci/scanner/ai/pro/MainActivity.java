@@ -1311,13 +1311,14 @@ public class MainActivity extends Activity {
         JSONArray models=aiRequest("/v1/models",null,key).getJSONArray("data");
         if(models.length()==0)throw new IOException("Sunucu erişilebilir fakat model yüklü değil.");
         String model=models.getJSONObject(0).getString("id");
-        JSONObject numeric=new JSONObject();
-        for(Map.Entry<String,Integer> item:counts.entrySet())numeric.put(item.getKey(),item.getValue());
+        boolean modern=counts.containsKey("Sıkı testi geçen (ham)");
+        int passed=counts.get(modern?"Sıkı testi geçen (ham)":"Kaliteyi geçen (ham)");
+        String numeric="Toplam="+counts.get("Toplam kanal")+", taranan="+counts.get("Taranan")+", "+(modern?"sıkı başarı":"eski kalite başarısı")+"="+passed+", sistem hatası="+counts.get("Sistem hatası")+", zaman aşımı="+counts.get("Zaman aşımı")+", takılan="+counts.get("Takılan");
+        if(modern)numeric+=", görüntü doğrulanamadı="+counts.get("Görüntü doğrulanamadı");
         JSONArray messages=new JSONArray();
-        messages.put(new JSONObject().put("role","system").put("content",
-            "Yalnızca verilen tarama sayılarıyla Türkçe, kısa ve okunabilir teknik bir değerlendirme hazırla. Sonuç, olası nedenler ve güvenli kontrol önerileri ver. RAM, ağ, SQLite arızası veya kaynak durumunu ölçülmüş gerçek gibi sunma. Eksik veriyi açıkça belirt. Kanal adresi, dış bağlantı, hesap bilgisi, sistem komutu veya otomatik işlem isteme. En fazla 3 kısa madde."));
-        messages.put(new JSONObject().put("role","user").put("content",numeric.toString()));
-        JSONObject payload=new JSONObject().put("model",model).put("messages",messages).put("temperature",0.2).put("max_tokens",120).put("stream",false);
+        messages.put(new JSONObject().put("role","system").put("content","Türkçe iki kısa cümleyle sayıları yorumla. Ölçülmeyen nedenleri kesinleştirme."));
+        messages.put(new JSONObject().put("role","user").put("content",numeric));
+        JSONObject payload=new JSONObject().put("model",model).put("messages",messages).put("temperature",0).put("max_tokens",48).put("stream",false);
         String answer=aiRequest("/v1/chat/completions",payload,key,180000).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content").trim();
         if(answer.isEmpty())throw new IOException("Boş AI yanıtı");
         return answer.length()>4000?answer.substring(0,4000):answer;
@@ -1353,8 +1354,19 @@ public class MainActivity extends Activity {
         aiReportBusy=true;
         new Thread(()->{
             String analysis;
+            long started=android.os.SystemClock.elapsedRealtime();
             try{analysis="\n\nPOCKETPAL AI YORUMU (öneri, kesin teşhis değil)\n"+askAiReport(counts,key);}
-            catch(Exception e){analysis="\n\nAI analizi alınamadı: "+aiError(e)+"\nSayısal kontrol yukarıda kullanılabilir.";}
+            catch(Exception e){
+                String detail=aiError(e), raw=e.getMessage();
+                if(raw!=null){String lower=raw.toLowerCase(Locale.ROOT);
+                    if(lower.contains("unexpected end")||lower.contains("premature eof"))detail+=" - Yanıt tamamlanmadan bağlantı kapandı.";
+                    else if(lower.contains("connection reset"))detail+=" - Bağlantı sıfırlandı.";
+                    else if(lower.contains("broken pipe"))detail+=" - Gönderim sırasında bağlantı kesildi.";
+                    else if(raw.equals("Boş AI yanıtı")||raw.equals("Boyut sınırı"))detail+=" - "+raw;
+                }
+                analysis="\n\nAI analizi alınamadı: "+detail+"\nSayısal kontrol yukarıda kullanılabilir.";
+            }
+            analysis+="\nAI işlem süresi: "+String.format(Locale.ROOT,"%.1f sn",(android.os.SystemClock.elapsedRealtime()-started)/1000.0);
             final String message=local+analysis;
             runOnUiThread(()->{
                 aiReportBusy=false;
