@@ -1264,7 +1264,7 @@ public class MainActivity extends Activity {
     // Report analysis is read-only. Only validated numeric aggregates leave the app.
     private boolean aiReportBusy=false;
     private LinkedHashMap<String,Integer> aiReportCounts(String report)throws IOException{
-        String[] keys={"Toplam kanal","Taranan","Kalan","Kaliteyi geçen (ham)","Düşük kalite","Açılmayan / hata","Takılan","Zaman aşımı","Sistem hatası","Diğer","SQLite kayıt sayısı"};
+        String[] keys={"Toplam kanal","Taranan","Kalan","Sıkı testi geçen (ham)","Eski test başarılı","Görüntü doğrulanamadı","Kaliteyi geçen (ham)","Düşük kalite","Açılmayan / hata","Takılan","Zaman aşımı","Sistem hatası","Diğer","SQLite kayıt sayısı"};
         Set<String> allowed=new HashSet<>(Arrays.asList(keys));
         LinkedHashMap<String,Integer> counts=new LinkedHashMap<>();
         for(String line:report.split("\\r?\\n")){
@@ -1274,19 +1274,31 @@ public class MainActivity extends Activity {
             if(counts.containsKey(label)||!value.matches("[0-9]{1,9}"))throw new IOException("Rapor sayı biçimi");
             counts.put(label,Integer.parseInt(value));
         }
-        if(counts.size()!=keys.length)throw new IOException("Eksik rapor sayacı");
+        boolean modern=counts.containsKey("Sıkı testi geçen (ham)");
+        if(modern==counts.containsKey("Kaliteyi geçen (ham)"))throw new IOException("Rapor başarı sayacı biçimi");
+        if(!modern&&(counts.containsKey("Eski test başarılı")||counts.containsKey("Görüntü doğrulanamadı")))throw new IOException("Karışık rapor biçimi");
         LinkedHashMap<String,Integer> ordered=new LinkedHashMap<>();
-        for(String key:keys)ordered.put(key,counts.get(key));
+        for(String key:keys){
+            if(modern&&key.equals("Kaliteyi geçen (ham)"))continue;
+            if(!modern&&(key.equals("Sıkı testi geçen (ham)")||key.equals("Eski test başarılı")||key.equals("Görüntü doğrulanamadı")))continue;
+            if(!counts.containsKey(key))throw new IOException("Eksik rapor sayacı");
+            ordered.put(key,counts.get(key));
+        }
         return ordered;
     }
     private String localAiReportSummary(Map<String,Integer> c){
-        int total=c.get("Toplam kanal"),done=c.get("Taranan"),passed=c.get("Kaliteyi geçen (ham)"),recorded=c.get("SQLite kayıt sayısı");
-        long classified=(long)passed+c.get("Düşük kalite")+c.get("Açılmayan / hata")+c.get("Takılan")+c.get("Zaman aşımı")+c.get("Sistem hatası")+c.get("Diğer");
+        boolean modern=c.containsKey("Sıkı testi geçen (ham)");
+        int total=c.get("Toplam kanal"),done=c.get("Taranan"),passed=c.get(modern?"Sıkı testi geçen (ham)":"Kaliteyi geçen (ham)"),recorded=c.get("SQLite kayıt sayısı");
+        long classified=(long)passed+c.getOrDefault("Eski test başarılı",0)+c.getOrDefault("Görüntü doğrulanamadı",0)+c.get("Düşük kalite")+c.get("Açılmayan / hata")+c.get("Takılan")+c.get("Zaman aşımı")+c.get("Sistem hatası")+c.get("Diğer");
         boolean consistent=done<=total&&recorded==done&&classified==recorded&&c.get("Kalan")==Math.max(0,total-done);
         StringBuilder summary=new StringBuilder("SAYISAL KONTROL\n");
         summary.append("İlerleme: ").append(total>0?String.format(Locale.ROOT,"%.1f%%",100.0*done/total):"Veri yok").append('\n');
-        summary.append("Kaliteyi geçme oranı (taranan): ").append(done>0?String.format(Locale.ROOT,"%.1f%%",100.0*passed/done):"Veri yok").append('\n');
+        summary.append(modern?"Sıkı testi geçme oranı (taranan): ":"Eski kalite testi geçme oranı (taranan): ").append(done>0?String.format(Locale.ROOT,"%.1f%%",100.0*passed/done):"Veri yok").append('\n');
         summary.append("SQLite sayaçları: ").append(consistent?"Uyumlu":"Kontrol gerekli").append('\n');
+        if(modern){
+            summary.append("Eski test başarılı: ").append(c.get("Eski test başarılı")).append('\n');
+            summary.append("Görüntü doğrulanamadı: ").append(c.get("Görüntü doğrulanamadı")).append('\n');
+        }else summary.append("Eski rapor biçimi: sıkı test ve görüntü doğrulama ayrımı mevcut değil.\n");
         if(c.get("Sistem hatası")>0)summary.append("Sistem hatası kaydı var; nedenini belirlemek için cihaz hata günlüğü gerekir.\n");
         if(c.get("Zaman aşımı")>0||c.get("Takılan")>0)summary.append("Zaman aşımı veya takılma kaydı var; tek başına ağ ya da RAM arızasını kanıtlamaz.\n");
         if(done<total)summary.append("Tarama henüz tamamlanmamış; kalan kanallar değerlendirilmiyor.\n");
