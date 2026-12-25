@@ -10,8 +10,8 @@ import android.database.sqlite.SQLiteStatement;
 /** Private, durable scan queue. All writes should run on the scan worker. */
 public final class ScanStore extends SQLiteOpenHelper {
     public ScanStore(Context context) {
-        super(context.getApplicationContext(), "scan_progress_v7.db", null, 5);
-        // Version 5 adds nullable diagnostic details; all existing rows remain.
+        super(context.getApplicationContext(), "scan_progress_v7.db", null, 6);
+        // Version 6 adds nullable metadata; all existing rows remain.
         setWriteAheadLoggingEnabled(true);
     }
     @Override public void onCreate(SQLiteDatabase db) {
@@ -21,6 +21,7 @@ public final class ScanStore extends SQLiteOpenHelper {
         createHistory(db);
         createMergeOutput(db);
         addDiagnosticColumns(db);
+        addMetadataColumns(db);
     }
     private void createHistory(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE IF NOT EXISTS job_history (id INTEGER PRIMARY KEY, total INTEGER NOT NULL, done INTEGER NOT NULL, exported INTEGER NOT NULL, archived_at INTEGER NOT NULL)");
@@ -34,13 +35,20 @@ public final class ScanStore extends SQLiteOpenHelper {
         db.execSQL("ALTER TABLE queue ADD COLUMN detail TEXT");
         db.execSQL("ALTER TABLE queue_history ADD COLUMN detail TEXT");
     }
+    private void addMetadataColumns(SQLiteDatabase db){
+        db.execSQL("ALTER TABLE queue ADD COLUMN country TEXT");
+        db.execSQL("ALTER TABLE queue ADD COLUMN category TEXT");
+        db.execSQL("ALTER TABLE queue_history ADD COLUMN country TEXT");
+        db.execSQL("ALTER TABLE queue_history ADD COLUMN category TEXT");
+    }
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        if (oldVersion < 1 || oldVersion > 4 || newVersion != 5)
+        if (oldVersion < 1 || oldVersion > 5 || newVersion != 6)
             throw new IllegalStateException("Unsupported scan database migration");
         if (oldVersion == 1) db.execSQL("CREATE INDEX IF NOT EXISTS queue_pending_idx ON queue(result, id)");
         if (oldVersion < 3) createHistory(db);
         if (oldVersion < 4) createMergeOutput(db);
         if (oldVersion < 5) addDiagnosticColumns(db);
+        if (oldVersion < 6) addMetadataColumns(db);
     }
     private boolean received(SQLiteDatabase db, java.io.File source) {
         try (Cursor c=db.rawQuery("SELECT 1 FROM batch_receipts WHERE filename=?",new String[]{source.getName()})) {
@@ -63,7 +71,7 @@ public final class ScanStore extends SQLiteOpenHelper {
             row.put("done",c.getInt(1));row.put("exported",c.getInt(2));
             row.put("archived_at",System.currentTimeMillis());
             long archive=db.insertOrThrow("job_history",null,row);
-            db.execSQL("INSERT INTO queue_history(job_id,channel_id,url,name,result,width,height,detail) SELECT ?,id,url,name,result,width,height,detail FROM queue",new Object[]{archive});
+            db.execSQL("INSERT INTO queue_history(job_id,channel_id,url,name,result,width,height,detail,country,category) SELECT ?,id,url,name,result,width,height,detail,country,category FROM queue",new Object[]{archive});
         }
     }
     public boolean hasPending() {
