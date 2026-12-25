@@ -503,11 +503,33 @@ public class ScanService extends Service {
     private void writePassed(OutputStream stream)throws IOException{
         BufferedWriter writer=new BufferedWriter(new OutputStreamWriter(stream,StandardCharsets.UTF_8),32768);
         writer.write("#EXTM3U\n");
+        Map<String,String[]> metadata=new HashMap<>();
+        try(Cursor c=store.results()){
+            int country=c.getColumnIndexOrThrow("country");
+            int category=c.getColumnIndexOrThrow("category");
+            while(c.moveToNext()){
+                String url=c.getString(1);
+                if(passed.containsKey(url))
+                    metadata.put(url,new String[]{c.getString(country),c.getString(category)});
+            }
+        }
         for(Map.Entry<String,String> e:passed.entrySet()){
-            writer.write("#EXTINF:-1,");writer.write(e.getValue().replace('\n',' ').replace('\r',' '));writer.write('\n');writer.write(e.getKey());writer.write('\n');
+            writer.write("#EXTINF:-1");
+            String[] fields=metadata.get(e.getKey());
+            if(fields!=null){
+                writeMetadata(writer,"tvg-country",fields[0]);
+                writeMetadata(writer,"group-title",fields[1]);
+            }
+            writer.write(',');writer.write(e.getValue().replace('\n',' ').replace('\r',' '));writer.write('\n');writer.write(e.getKey());writer.write('\n');
         }
         writer.flush();
     }
+    private static void writeMetadata(BufferedWriter writer,String key,String value)throws IOException{
+        if(value==null||value.trim().isEmpty())return;
+        String clean=value.replace('\r',' ').replace('\n',' ').replace('"','\'').trim();
+        writer.write(" "+key+"=\""+clean+"\"");
+    }
+
     private void end(String s){end(s,true);}
     private void end(String s,boolean flushOnExit){
         running=false;token++;inFlight=false;handler.removeCallbacksAndMessages(null);
