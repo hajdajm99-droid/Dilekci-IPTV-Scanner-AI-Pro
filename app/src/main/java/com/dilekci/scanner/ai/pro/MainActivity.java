@@ -34,12 +34,46 @@ public class MainActivity extends Activity {
         if(value==null || value.length()>16384)return false;
         try{java.net.URI u=new java.net.URI(value);return ("https".equalsIgnoreCase(u.getScheme())||"http".equalsIgnoreCase(u.getScheme()))&&u.getHost()!=null;}catch(Exception e){return false;}
     }
+    // M3U metadata: keep legacy string records readable; only tagged entries use JSON.
+    private static final String M3U_META="\u001eM3U6:";
+    private static int extinfComma(String line){
+        boolean quoted=false;
+        for(int i=0;i<line.length();i++){char ch=line.charAt(i);if(ch=='"')quoted=!quoted;else if(ch==','&&!quoted)return i;}
+        return -1;
+    }
+    private static String m3uAttribute(String header,String key){
+        java.util.regex.Matcher m=java.util.regex.Pattern.compile("(?:^|\\s)"+key+"\\s*=\\s*\"([^\"]*)\"",java.util.regex.Pattern.CASE_INSENSITIVE).matcher(header);
+        return m.find()?m.group(1).trim():"";
+    }
+    private static String parseExtinf(String line){
+        int comma=extinfComma(line);String name=comma<0?"Kanal":line.substring(comma+1).trim();
+        if(name.isEmpty())name="Kanal";
+        String header=comma<0?line:line.substring(0,comma);
+        String country=m3uAttribute(header,"tvg-country"),category=m3uAttribute(header,"group-title");
+        if(country.isEmpty()&&category.isEmpty())return name;
+        try{return M3U_META+new JSONObject().put("name",name).put("country",country).put("category",category).toString();}catch(JSONException e){return name;}
+    }
+    private static JSONObject channelMetadata(String value){
+        if(value!=null&&value.startsWith(M3U_META))try{return new JSONObject(value.substring(M3U_META.length()));}catch(JSONException ignored){}
+        return null;
+    }
+    private static String channelName(String value){
+        JSONObject meta=channelMetadata(value);return meta==null?(value==null?"Kanal":value):meta.optString("name","Kanal");
+    }
+    private static String cleanM3u(String value){return value.replace('\r',' ').replace('\n',' ');}
+    private static String extinfLine(String value){
+        JSONObject meta=channelMetadata(value);StringBuilder line=new StringBuilder("#EXTINF:-1");
+        if(meta!=null){String country=cleanM3u(meta.optString("country")).replace('"',' '),category=cleanM3u(meta.optString("category")).replace('"',' ');
+            if(!country.isEmpty())line.append(" tvg-country=\"").append(country).append('"');
+            if(!category.isEmpty())line.append(" group-title=\"").append(category).append('"');}
+        String name=cleanM3u(channelName(value)).trim();return line.append(',').append(name.isEmpty()?"Kanal":name).toString();
+    }
     private void parseLocal(byte[] bytes,LinkedHashMap<String,String> found){
         String text=new String(bytes,StandardCharsets.UTF_8);String name="Kanal";
         if(text.contains("#EXT-X-"))return;
         try(BufferedReader reader=new BufferedReader(new StringReader(text))){String raw;while((raw=reader.readLine())!=null){
             String line=raw.replace("\uFEFF", "").trim();
-            if(line.startsWith("#EXTINF:")){int comma=line.indexOf(',');name=comma<0?"Kanal":line.substring(comma+1).trim();}
+            if(line.startsWith("#EXTINF:")){name=parseExtinf(line);}
             else if(!line.isEmpty()&&!line.startsWith("#")){if(validStream(line))found.putIfAbsent(line,name.isEmpty()?"Kanal":name);name="Kanal";}
         }}catch(IOException ignored){}
     }
@@ -145,7 +179,7 @@ public class MainActivity extends Activity {
                     if(directHls) channels.put(url.toExternalForm(),"HLS yayın");
                     if(!directHls) try(BufferedReader reader=new BufferedReader(new StringReader(text))) {String raw;while((raw=reader.readLine())!=null) {
                         String line=raw.replace("\uFEFF", "").trim();
-                        if(line.startsWith("#EXTINF:")) { int comma=line.indexOf(','); name=comma>=0?line.substring(comma+1).trim():"Kanal"; }
+                        if(line.startsWith("#EXTINF:")) { name=parseExtinf(line); }
                         else if(!line.isEmpty()&&!line.startsWith("#")) {
                             URL channel;
                             try { channel=new URL(url,line); } catch(Exception e){name=null;continue;}
@@ -280,7 +314,7 @@ public class MainActivity extends Activity {
                 try(BufferedReader reader=new BufferedReader(new InputStreamReader(limited,StandardCharsets.UTF_8))){String raw,name="Kanal";while((raw=reader.readLine())!=null){
                     if(raw.contains("#EXT-X-"))throw new IOException("Kanal bulunamadı");
                     String line=raw.replace("\uFEFF", "").trim();
-                    if(line.startsWith("#EXTINF:")){int comma=line.indexOf(',');name=comma<0?"Kanal":line.substring(comma+1).trim();}
+                    if(line.startsWith("#EXTINF:")){name=parseExtinf(line);}
                     else if(!line.isEmpty()&&!line.startsWith("#")){if(validStream(line))found.putIfAbsent(line,name.isEmpty()?"Kanal":name);name="Kanal";}
                 }}
                 if(found.isEmpty())throw new IOException("Kanal bulunamadı");return found;
@@ -362,8 +396,7 @@ public class MainActivity extends Activity {
                         for(Map<String,String> source:sources)for(Map.Entry<String,String> e:source.entrySet()){
                             String url=e.getKey().trim();if(!validStream(url)){invalid++;continue;}if(!seen.add(url))continue;
                             if(++count>MAX_SCAN_CHANNELS)throw new IOException("En fazla 50.000 kanal seçin.");
-                            String name=e.getValue()==null?"Kanal":e.getValue().replace('\n',' ').replace('\r',' ').trim();
-                            out.write("#EXTINF:-1,");out.write(name.isEmpty()?"Kanal":name);out.write('\n');out.write(url);out.write('\n');
+                            out.write(extinfLine(e.getValue()));out.write('\n');out.write(url);out.write('\n');
                         }
                         if(count==0)throw new IOException("Geçerli kanal yok.");
                         out.flush();stream.getFD().sync();
@@ -464,7 +497,7 @@ public class MainActivity extends Activity {
                     android.util.AtomicFile source=new android.util.AtomicFile(new File(getFilesDir(),"scan_queue.m3u"));
                     try(BufferedReader in=new BufferedReader(new InputStreamReader(source.openRead(),StandardCharsets.UTF_8))){
                         if(!"#EXTM3U".equals(in.readLine()))throw new IOException("Liste biçimi");
-                        String name,url;while((name=in.readLine())!=null){url=in.readLine();if(!name.startsWith("#EXTINF:")||!validStream(url))throw new IOException("Liste biçimi");int comma=name.indexOf(',');channels.putIfAbsent(url,comma<0?"Kanal":name.substring(comma+1));if(channels.size()>MAX_SCAN_CHANNELS)throw new IOException("Kanal sınırı");}
+                        String name,url;while((name=in.readLine())!=null){url=in.readLine();if(!name.startsWith("#EXTINF:")||!validStream(url))throw new IOException("Liste biçimi");channels.putIfAbsent(url,parseExtinf(name));if(channels.size()>MAX_SCAN_CHANNELS)throw new IOException("Kanal sınırı");}
                     }
                     }
                 }else try(ScanStore store=new ScanStore(this);android.database.Cursor c=store.results()){
@@ -505,8 +538,7 @@ public class MainActivity extends Activity {
                     try(BufferedWriter out=new BufferedWriter(new OutputStreamWriter(stream,StandardCharsets.UTF_8))){
                         out.write("#EXTM3U\n");
                         for(Map.Entry<String,String> e:channels.entrySet()){
-                            String name=e.getValue()==null?"Kanal":e.getValue().replace('\n',' ').replace('\r',' ');
-                            out.write("#EXTINF:-1,"+name+"\n"+e.getKey()+"\n");
+                            out.write(extinfLine(e.getValue())+"\n"+e.getKey()+"\n");
                         }
                     }
                 }
@@ -1007,13 +1039,13 @@ public class MainActivity extends Activity {
         Runnable showSelection=()->{selectionInfo.setText("OK: Kanal seç | "+checkedChannels.size()+" kanal seçili");channelAll.setText(!channelsShown.isEmpty()&&checkedChannels.size()==channelsShown.size()?"SEÇİMİ KALDIR":"TÜMÜNÜ SEÇ");channelAll.setEnabled(!channelsShown.isEmpty());channelErase.setEnabled(!channelsShown.isEmpty());};
         BaseAdapter channelAdapter=new BaseAdapter(){
             public int getCount(){return channelsShown.size();}
-            public Object getItem(int p){return channelsShown.get(p).getValue();}
+            public Object getItem(int p){return channelName(channelsShown.get(p).getValue());}
             public long getItemId(int p){return p;}
             public android.view.View getView(int p,android.view.View old,android.view.ViewGroup parent){
                 CheckedTextView row=old instanceof CheckedTextView?(CheckedTextView)old:(CheckedTextView)getLayoutInflater().inflate(android.R.layout.simple_list_item_multiple_choice,parent,false);
                 Map.Entry<String,String> channel=channelsShown.get(p);
                 row.setTextColor(Color.WHITE);row.setTextSize(14);row.setPadding(dp(10),dp(8),dp(10),dp(8));
-                row.setText((p+1)+". "+channel.getValue());row.setChecked(checkedChannels.contains(channel.getKey()));
+                row.setText((p+1)+". "+channelName(channel.getValue()));row.setChecked(checkedChannels.contains(channel.getKey()));
                 return row;
             }
         };scroll.setAdapter(channelAdapter);
