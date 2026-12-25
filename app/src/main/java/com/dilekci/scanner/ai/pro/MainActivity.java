@@ -963,8 +963,16 @@ public class MainActivity extends Activity {
             button.setTextSize(11);button.setPadding(dp(2),0,dp(2),0);button.setFocusable(true);button.setFocusableInTouchMode(true);
             countryDeleteRow.addView(button,new LinearLayout.LayoutParams(0,-1,1));
         }
+        LinearLayout leftAllRow=new LinearLayout(this);leftAllRow.setOrientation(LinearLayout.HORIZONTAL);
+        left.addView(leftAllRow,new LinearLayout.LayoutParams(-1,dp(40)));
+        Button countryAll=new Button(this),countryErase=new Button(this);
+        countryAll.setText("TÜMÜNÜ SEÇ");countryErase.setText("TÜMÜNÜ SİL");
+        for(Button button:new Button[]{countryAll,countryErase}){
+            button.setTextSize(10);button.setPadding(dp(2),0,dp(2),0);button.setFocusable(true);button.setFocusableInTouchMode(true);
+            leftAllRow.addView(button,new LinearLayout.LayoutParams(0,-1,1));
+        }
         TextView countryInfo=addText(left,"OK: Liste seçimi | ←: Silme",12);
-        Runnable showCountrySelection=()->countryInfo.setText(countryDeleteMode[0]?"OK: Ülke seç | "+checkedCountries.size()+" seçili":"OK: Liste seçimi | ←: Silme");
+        Runnable showCountrySelection=()->{countryInfo.setText(countryDeleteMode[0]?"OK: Ülke seç | "+checkedCountries.size()+" seçili":"OK: Liste seçimi | ←: Silme");countryAll.setText(countryDeleteMode[0]&&checkedCountries.size()==labels.size()?"SEÇİMİ KALDIR":"TÜMÜNÜ SEÇ");};
         countryMode.setOnClickListener(v->{
             countryDeleteMode[0]=!countryDeleteMode[0];checkedCountries.clear();list.clearChoices();
             list.setChoiceMode(countryDeleteMode[0]?ListView.CHOICE_MODE_NONE:ListView.CHOICE_MODE_SINGLE);
@@ -984,8 +992,16 @@ public class MainActivity extends Activity {
             button.setTextSize(12);button.setPadding(dp(3),0,dp(3),0);button.setFocusable(true);button.setFocusableInTouchMode(true);
             deleteRow.addView(button,new LinearLayout.LayoutParams(0,-1,1));
         }
+        LinearLayout rightAllRow=new LinearLayout(this);rightAllRow.setOrientation(LinearLayout.HORIZONTAL);
+        right.addView(rightAllRow,new LinearLayout.LayoutParams(-1,dp(40)));
+        Button channelAll=new Button(this),channelErase=new Button(this);
+        channelAll.setText("TÜMÜNÜ SEÇ");channelErase.setText("TÜMÜNÜ SİL");
+        for(Button button:new Button[]{channelAll,channelErase}){
+            button.setTextSize(10);button.setPadding(dp(2),0,dp(2),0);button.setFocusable(true);button.setFocusableInTouchMode(true);
+            rightAllRow.addView(button,new LinearLayout.LayoutParams(0,-1,1));
+        }
         TextView selectionInfo=addText(right,"OK: Kanal seç | 0 kanal seçili",12);
-        Runnable showSelection=()->selectionInfo.setText("OK: Kanal seç | "+checkedChannels.size()+" kanal seçili");
+        Runnable showSelection=()->{selectionInfo.setText("OK: Kanal seç | "+checkedChannels.size()+" kanal seçili");channelAll.setText(!channelsShown.isEmpty()&&checkedChannels.size()==channelsShown.size()?"SEÇİMİ KALDIR":"TÜMÜNÜ SEÇ");channelAll.setEnabled(!channelsShown.isEmpty());channelErase.setEnabled(!channelsShown.isEmpty());};
         BaseAdapter channelAdapter=new BaseAdapter(){
             public int getCount(){return channelsShown.size();}
             public Object getItem(int p){return channelsShown.get(p).getValue();}
@@ -1037,6 +1053,27 @@ public class MainActivity extends Activity {
             });
         };
         countrySingle.setOnClickListener(v->requestCountryDelete.accept(1));countryMulti.setOnClickListener(v->requestCountryDelete.accept(2));
+        countryAll.setOnClickListener(v->{
+            if(!countryDeleteMode[0])countryMode.performClick();
+            boolean all=checkedCountries.size()==labels.size();checkedCountries.clear();
+            if(!all)checkedCountries.addAll(labels);
+            showCountrySelection.run();adapter.notifyDataSetChanged();countryAll.requestFocus();
+        });
+        countryErase.setOnClickListener(v->confirmCountryGroupDelete(new LinkedHashSet<>(labels),groupIds,snapshot,()->{
+            if(browser[0]!=null)browser[0].dismiss();showCountryBrowser();
+        }));
+        channelAll.setOnClickListener(v->{
+            boolean all=checkedChannels.size()==channelsShown.size();checkedChannels.clear();
+            if(!all)for(Map.Entry<String,String> channel:channelsShown)checkedChannels.add(channel.getKey());
+            showSelection.run();channelAdapter.notifyDataSetChanged();
+        });
+        channelErase.setOnClickListener(v->{
+            if(current[0]<0||current[0]>=labels.size())return;
+            String label=labels.get(current[0]);
+            confirmChannelDelete(label,groupIds.get(label),new LinkedHashSet<>(groups.get(label).keySet()),snapshot,()->{
+                if(browser[0]!=null)browser[0].dismiss();showCountryBrowser(label);
+            });
+        });
         list.setOnItemClickListener((parent,view,position,id)->{
             display.accept(position);
             if(countryDeleteMode[0]){
@@ -1060,7 +1097,7 @@ public class MainActivity extends Activity {
         Button close=dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE);close.setFocusable(true);close.setFocusableInTouchMode(true);close.setTextColor(Color.WHITE);
         Button scanPick=dialog.getButton(android.app.AlertDialog.BUTTON_NEUTRAL);scanPick.setFocusable(true);scanPick.setFocusableInTouchMode(true);
         scanPick.setOnClickListener(v->showScanFolderPicker(snapshot,dialog::dismiss));
-        for(android.view.View view:new android.view.View[]{list,countryMode,countrySingle,countryMulti,scroll,singleDelete,multiDelete,scanPick,close}){browserFocus(view,false);if(view instanceof Button)((Button)view).setTextColor(Color.WHITE);view.setOnFocusChangeListener((v,focused)->browserFocus(v,focused));}
+        for(android.view.View view:new android.view.View[]{list,countryMode,countrySingle,countryMulti,countryAll,countryErase,scroll,singleDelete,multiDelete,channelAll,channelErase,scanPick,close}){browserFocus(view,false);if(view instanceof Button)((Button)view).setTextColor(Color.WHITE);view.setOnFocusChangeListener((v,focused)->browserFocus(v,focused));}
         list.setOnKeyListener((v,key,event)->{
             if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;
             if(key==android.view.KeyEvent.KEYCODE_DPAD_RIGHT){scroll.requestFocus();return true;}
@@ -1068,11 +1105,15 @@ public class MainActivity extends Activity {
             return false;
         });
         countryMode.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_UP:case android.view.KeyEvent.KEYCODE_DPAD_LEFT:list.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:scroll.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:countrySingle.requestFocus();return true;default:return false;}});
-        countrySingle.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:case android.view.KeyEvent.KEYCODE_DPAD_UP:countryMode.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:countryMulti.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:scanPick.requestFocus();return true;default:return false;}});
-        countryMulti.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:countrySingle.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_UP:countryMode.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:singleDelete.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:scanPick.requestFocus();return true;default:return false;}});
+        countrySingle.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:case android.view.KeyEvent.KEYCODE_DPAD_UP:countryMode.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:countryMulti.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:countryAll.requestFocus();return true;default:return false;}});
+        countryMulti.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:countrySingle.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_UP:countryMode.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:singleDelete.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:countryErase.requestFocus();return true;default:return false;}});
         scroll.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:list.requestFocus();list.setSelection(current[0]);return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:singleDelete.requestFocus();return true;default:return false;}});
-        singleDelete.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:case android.view.KeyEvent.KEYCODE_DPAD_UP:scroll.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:multiDelete.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:close.requestFocus();return true;default:return false;}});
-        multiDelete.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:singleDelete.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_UP:scroll.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:case android.view.KeyEvent.KEYCODE_DPAD_DOWN:close.requestFocus();return true;default:return false;}});
+        singleDelete.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:case android.view.KeyEvent.KEYCODE_DPAD_UP:scroll.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:multiDelete.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:channelAll.requestFocus();return true;default:return false;}});
+        multiDelete.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_LEFT:singleDelete.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_UP:scroll.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:close.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:channelErase.requestFocus();return true;default:return false;}});
+        countryAll.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_UP:countrySingle.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:scanPick.requestFocus();return true;default:return false;}});
+        countryErase.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_UP:countryMulti.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:scanPick.requestFocus();return true;default:return false;}});
+        channelAll.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_UP:singleDelete.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:close.requestFocus();return true;default:return false;}});
+        channelErase.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_UP:multiDelete.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_DOWN:close.requestFocus();return true;default:return false;}});
         scanPick.setOnKeyListener((v,key,event)->{if(event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return false;switch(key){case android.view.KeyEvent.KEYCODE_DPAD_UP:countrySingle.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_LEFT:multiDelete.requestFocus();return true;case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:case android.view.KeyEvent.KEYCODE_DPAD_DOWN:close.requestFocus();return true;default:return false;}});
         close.setOnKeyListener((v,key,event)->{if(event.getAction()==android.view.KeyEvent.ACTION_DOWN&&key==android.view.KeyEvent.KEYCODE_DPAD_LEFT){scanPick.requestFocus();return true;}return false;});
         int initial=preferredLabel==null?0:labels.indexOf(preferredLabel);if(initial<0)initial=0;
