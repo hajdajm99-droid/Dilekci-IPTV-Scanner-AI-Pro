@@ -78,6 +78,224 @@ public class MainActivity extends Activity {
         }}catch(IOException ignored){}
     }
 
+
+    // World TV transfer (isolated from the existing AI, folder and manual scan UI).
+    // Protocol: explicit Activity launched for result; one granted content URI.
+    private static final String WORLD_TV_TRANSFER="com.dilekci.scanner.ai.pro.IMPORT_APPROVED_M3U";
+    private static final String WORLD_TV_PACKAGE="com.dilekci.worldtv.premium";
+    private static final int WORLD_TV_TRANSFER_LIMIT=16*1024*1024;
+
+    private static boolean isWorldTvTransfer(Intent intent){
+        return intent!=null && WORLD_TV_TRANSFER.equals(intent.getAction());
+    }
+
+    // Exact, pre-existing public broadcaster seed manifests from World TV.
+    // A channel name alone is never sufficient evidence of its source.
+    private static Map<String,String[]> worldTvApprovedSources(){
+        Map<String,String[]> sources=new HashMap<>();
+        sources.put("https://dwamdstream102.akamaized.net/hls/live/2015525/dwstream102/index.m3u8", new String[]{"DW English","DE","haber"});
+        sources.put("https://live.france24.com/hls/live/2037218/F24_EN_HI_HLS/master_2300.m3u8", new String[]{"France 24 English","FR","haber"});
+        sources.put("https://linear901-oo-hls0-prd-gtm.delivery.skycdp.com/17501/sde-fast-skynews/master.m3u8", new String[]{"Sky News","GB","haber"});
+        sources.put("https://cbsn-us.cbsnstream.cbsnews.com/out/v1/55a8648e8f134e82a470f83d562deeca/master.m3u8", new String[]{"CBS News 24/7","US","haber"});
+        sources.put("https://hls.savoir.media/live/stream.m3u8", new String[]{"Savoir Média","CA","belgesel"});
+        sources.put("https://abc-news-dmd-streams-1.akamaized.net/out/v1/abc83881886746b0802dc3e7ca2bc792/index.m3u8", new String[]{"ABC News Australia","AU","haber"});
+        sources.put("https://media-tyo.hls.nhkworld.jp/hls/w/live/master.m3u8", new String[]{"NHK WORLD-JAPAN","JP","haber"});
+        sources.put("https://amdlive-ch01-ctnd-com.akamaized.net/arirang_1ch/smil:arirang_1ch.smil/playlist.m3u8", new String[]{"Arirang TV","KR","ulusal"});
+        sources.put("https://vivo.canaloncelive.tv/securepkgr3/oncemexico/playlist.m3u8", new String[]{"Canal Once","MX","eğitim"});
+        sources.put("https://tvr-international.lg.mncdn.com/tvrinternational/smil:tvrinternational.smil/playlist.m3u8", new String[]{"TVR International","RO","ulusal"});
+        sources.put("https://oe24.mdn.ors.at/live/eds/oe24tv_hd/hls_nodrm/oe24tv_hd-nodrm.m3u8", new String[]{"oe24 TV","AT","haber"});
+        sources.put("https://ms01.w24.at/W24/smil:liveevent.smil/playlist.m3u8", new String[]{"W24","AT","yerel"});
+        sources.put("https://streaming14.huberwebmedia.at/LiveApp/streams/livestream.m3u8", new String[]{"Tirol TV","AT","yerel"});
+        return sources;
+    }
+
+    private static final class WorldTvTransferBatch {
+        final LinkedHashMap<String,String> entries=new LinkedHashMap<>();
+        int excluded;
+        int duplicates;
+    }
+
+    private static WorldTvTransferBatch parseWorldTvTransfer(byte[] bytes)throws IOException{
+        WorldTvTransferBatch batch=new WorldTvTransferBatch();
+        Map<String,String[]> approved=worldTvApprovedSources();
+        try(BufferedReader reader=new BufferedReader(new InputStreamReader(
+                new ByteArrayInputStream(bytes),StandardCharsets.UTF_8))){
+            String first=reader.readLine();
+            if(first==null||!first.replace("\uFEFF","").trim().equals("#EXTM3U"))
+                throw new IOException("Geçerli M3U liste başlığı yok.");
+            String pending=null;
+            int rows=0;
+            String line;
+            while((line=reader.readLine())!=null){
+                line=line.trim();
+                if(line.isEmpty())continue;
+                if(line.startsWith("#EXT-X-"))
+                    throw new IOException("Kanal listesi yerine tekil HLS manifesti gönderildi.");
+                if(line.startsWith("#EXTINF:")){
+                    if(pending!=null)batch.excluded++;
+                    pending=line;
+                    continue;
+                }
+                if(line.startsWith("#")){
+                    // Discard unexpected directives; never transmit headers, cookies,
+                    // playback options, or authorization information to the scanner.
+                    if(pending!=null){batch.excluded++;pending=null;}
+                    continue;
+                }
+                if(++rows>MAX_SCAN_CHANNELS)throw new IOException("En fazla 50.000 kanal gönderilebilir.");
+                String[] source=approved.get(line);
+                if(pending==null||source==null){
+                    batch.excluded++;
+                }else{
+                    String supplied=parseExtinf(pending);
+                    JSONObject meta=channelMetadata(supplied);
+                    String country=meta==null?"":meta.optString("country");
+                    String category=meta==null?"":meta.optString("category");
+                    String label=java.text.Normalizer.normalize(channelName(supplied)+" "+category,
+                        java.text.Normalizer.Form.NFD).replaceAll("\\p{M}","").toLowerCase(Locale.ROOT);
+                    boolean blocked=label.matches(".*(?:18\\s*\\+|\\bxxx\\b|\\badult\\b|porn|erotik|erotic|yetiskin|nsfw).*");
+                    if(blocked||(!country.isEmpty()&&!source[1].equalsIgnoreCase(country))){
+                        batch.excluded++;
+                    }else if(batch.entries.containsKey(line)){
+                        batch.duplicates++;
+                    }else{
+                        try{
+                            // Canonical metadata for the approved exact source.
+                            String value=M3U_META+new JSONObject().put("name",source[0])
+                                .put("country",source[1]).put("category",source[2]).toString();
+                            batch.entries.put(line,value);
+                        }catch(JSONException e){throw new IOException("Kanal bilgisi okunamadı.",e);}
+                    }
+                }
+                pending=null;
+            }
+            if(pending!=null)batch.excluded++;
+        }
+        return batch;
+    }
+
+    private void worldTvTransferMessage(String message){
+        if(isDestroyed()||isFinishing())return;
+        result.setText(message);
+        Toast.makeText(this,message,Toast.LENGTH_LONG).show();
+    }
+
+    private void receiveWorldTvTransfer(Intent intent){
+        // Consume once; a normal Activity recreation must not enqueue it again.
+        if(!isWorldTvTransfer(intent))return;
+        setIntent(new Intent(this,MainActivity.class));
+        if(!WORLD_TV_PACKAGE.equals(getCallingPackage())){
+            worldTvTransferMessage("World TV aktarım kaynağı doğrulanamadı.");return;
+        }
+        final Uri uri=intent.getData();
+        final android.content.ClipData clip=intent.getClipData();
+        if(uri==null||!"content".equals(uri.getScheme())||
+            (clip!=null&&(clip.getItemCount()!=1||!uri.equals(clip.getItemAt(0).getUri())))||
+            (intent.getFlags()&Intent.FLAG_GRANT_READ_URI_PERMISSION)==0||
+            checkUriPermission(uri,android.os.Process.myPid(),android.os.Process.myUid(),
+                Intent.FLAG_GRANT_READ_URI_PERMISSION)!=android.content.pm.PackageManager.PERMISSION_GRANTED){
+            worldTvTransferMessage("World TV dosyasını okuma izni alınamadı.");return;
+        }
+        if(preparingScan||ScanService.running||!storageOK){
+            worldTvTransferMessage("Önce mevcut işlemi tamamlayın. World TV dosyası değiştirilmedi.");return;
+        }
+        preparingScan=true;
+        result.setText("World TV listesi kontrol ediliyor...");
+        new Thread(()->{
+            WorldTvTransferBatch prepared=null;
+            String error=null;
+            try(InputStream in=getContentResolver().openInputStream(uri)){
+                if(in==null)throw new IOException("World TV dosyası açılamadı.");
+                prepared=parseWorldTvTransfer(bounded(in,WORLD_TV_TRANSFER_LIMIT));
+            }catch(Exception e){error="World TV listesi okunamadı veya biçimi geçersiz.";}
+            final WorldTvTransferBatch batch=prepared;
+            final String failure=error;
+            runOnUiThread(()->{
+                if(isDestroyed()||isFinishing()||!visible){preparingScan=false;return;}
+                if(failure!=null){preparingScan=false;worldTvTransferMessage(failure);return;}
+                if(batch.entries.isEmpty()){
+                    preparingScan=false;
+                    worldTvTransferMessage("Onaylı kamu yayıncısı adresi bulunamadı. Tarama başlatılmadı.");
+                    return;
+                }
+                android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this)
+                    .setTitle("World TV • M3U aktarımı")
+                    .setMessage("Onaylı kanal: "+batch.entries.size()+
+                        "\nTekrar: "+batch.duplicates+"\nKabul edilmeyen: "+batch.excluded+
+                        "\n\nYalnızca erişim ve test izniniz olan yayınları tarayın. "+
+                        "Mevcut kayıtlar korunur. Tamamlanan sıkı testin başarılı sonuçları tek M3U olarak İndirilenler'e kaydedilir.")
+                    .setNegativeButton("İptal",(d,w)->{preparingScan=false;renderFolders();})
+                    .setPositiveButton("Taramayı başlat",(d,w)->queueWorldTvTransfer(batch))
+                    .create();
+                dialog.setOnCancelListener(d->{preparingScan=false;renderFolders();});
+                dialog.show();
+            });
+        },"DilekciWorldTvRead").start();
+    }
+
+    private void queueWorldTvTransfer(WorldTvTransferBatch batch){
+        if(!visible||isFinishing()||isDestroyed()){
+            preparingScan=false;return;
+        }
+        result.setText("World TV birleşik tarama kuyruğu hazırlanıyor...");
+        new Thread(()->{
+            File temporary=null;
+            String error=null;
+            try{
+                temporary=File.createTempFile("world_transfer_",".part",getFilesDir());
+                try(FileOutputStream stream=new FileOutputStream(temporary);
+                    BufferedWriter out=new BufferedWriter(new OutputStreamWriter(stream,StandardCharsets.UTF_8))){
+                    out.write("#EXTM3U\n");
+                    for(Map.Entry<String,String> row:batch.entries.entrySet()){
+                        out.write(extinfLine(row.getValue()));out.newLine();
+                        out.write(row.getKey());out.newLine();
+                    }
+                    out.flush();stream.getFD().sync();
+                }
+                synchronized(ScanService.QUEUE_LOCK){
+                    if(ScanService.running||ScanService.queueBuilders!=0||
+                       ScanService.waitingFiles(this).length!=0||ScanService.freshFiles(this).length!=0)
+                        throw new IOException("Önce mevcut veya bekleyen taramayı tamamlayın.");
+                    try(ScanStore store=new ScanStore(this)){
+                        if(store.hasPending())throw new IOException("Önce bekleyen taramayı tamamlayın.");
+                    }
+                    // Match the existing #163 merge-output protocol exactly.
+                    File ready=new File(getFilesDir(),"scan_new_"+System.currentTimeMillis()+
+                        "_merge_"+UUID.randomUUID()+".m3u");
+                    if(!temporary.renameTo(ready))throw new IOException("Aktarım kuyruğu kaydedilemedi.");
+                    temporary=null;
+                }
+            }catch(Exception e){
+                error=e instanceof IOException && e.getMessage()!=null?e.getMessage():"Kuyruk kontrol edilemedi; kayıtlar korundu.";
+            }finally{if(temporary!=null)temporary.delete();}
+            final String failure=error;
+            runOnUiThread(()->{
+                preparingScan=false;
+                if(isDestroyed()||isFinishing())return;
+                if(failure!=null){worldTvTransferMessage(failure);return;}
+                setResult(RESULT_OK);
+                if(!visible){
+                    result.setText("World TV kuyruğu korundu. Uygulamayı açıp bekleyen taramaya devam edin.");
+                    return;
+                }
+                result.setText("World TV: "+batch.entries.size()+" kanal tek sonuç için kuyruğa alındı.");
+                try{
+                    Intent start=new Intent(this,ScanService.class).setAction(ScanService.START);
+                    if(android.os.Build.VERSION.SDK_INT>=26)startForegroundService(start);
+                    else startService(start);
+                }catch(Exception e){result.append("\nServis başlatılamadı; bekleyen kuyruk korundu.");}
+            });
+        },"DilekciWorldTvQueue").start();
+    }
+
+    @Override protected void onNewIntent(Intent intent){
+        super.onNewIntent(intent);
+        // getCallingPackage() refers to the original launch, not a reused
+        // instance's later Intent. Require a fresh, authenticated launch.
+        if(isWorldTvTransfer(intent))
+            worldTvTransferMessage("Aktarım için World TV uygulamasından yeni gönderim başlatın.");
+    }
+
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         loadAiSettings();
@@ -218,7 +436,10 @@ public class MainActivity extends Activity {
         LinearLayout right=new LinearLayout(this); right.setOrientation(LinearLayout.VERTICAL); right.setPadding(12,20,12,12);
         addText(right,"CANLI TV ÖNİZLEME",20); preview=new android.view.SurfaceView(this); preview.getHolder().addCallback(new android.view.SurfaceHolder.Callback(){ public void surfaceCreated(android.view.SurfaceHolder h){if(visible)ScanService.setPreview(h.getSurface());} public void surfaceChanged(android.view.SurfaceHolder h,int f,int w,int z){if(visible)ScanService.setPreview(h.getSurface());} public void surfaceDestroyed(android.view.SurfaceHolder h){ScanService.setPreview(null);} }); right.addView(preview,new LinearLayout.LayoutParams(-1,0,1)); status=addText(right,"Tarama bekleniyor",18);
         root.addView(right,new LinearLayout.LayoutParams(0,-1,6)); setContentView(root); loadFolders(); renderFolders(); command.requestFocus();
-        if(state==null && !ScanService.running) showStartup(root,command);
+        if(isWorldTvTransfer(getIntent())){
+            if(state==null)receiveWorldTvTransfer(getIntent());
+            else setIntent(new Intent(this,MainActivity.class));
+        }else if(state==null && !ScanService.running) showStartup(root,command);
     }
 
     // V9: independent seven-second startup overlay; existing scanner is unchanged.
