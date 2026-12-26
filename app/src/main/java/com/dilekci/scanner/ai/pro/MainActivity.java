@@ -26,7 +26,7 @@ public class MainActivity extends Activity {
     private TextView result;
     private String lastResearchReport="Henüz araştırma sonucu yok.";
     private final Handler timer = new Handler(Looper.getMainLooper());
-    private byte[] bounded(InputStream in,int limit) throws IOException {
+    private static byte[] bounded(InputStream in,int limit) throws IOException {
         ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] b=new byte[8192];int n;
         while((n=in.read(b))!=-1){if(out.size()+n>limit)throw new IOException("Boyut sınırı");out.write(b,0,n);}return out.toByteArray();
     }
@@ -84,6 +84,21 @@ public class MainActivity extends Activity {
     private static final String WORLD_TV_TRANSFER="com.dilekci.scanner.ai.pro.IMPORT_APPROVED_M3U";
     private static final String WORLD_TV_PACKAGE="com.dilekci.worldtv.premium";
     private static final int WORLD_TV_TRANSFER_LIMIT=16*1024*1024;
+    private static final String WORLD_TV_HANDLED_STATE="world_tv_transfer_handled_v1";
+    private Intent pendingWorldTvIntent;
+    private WorldTvTransferBatch pendingWorldTvBatch;
+    private String pendingWorldTvMessage;
+    private boolean worldTvResumed;
+    private boolean worldTvHandled;
+    private static final String WORLD_TV_FOLDER_PREFIX="World TV Aktarımı • ";
+    // A transfer opens a second Activity in the sender's task. Protect the
+    // existing atomic folder file against stale snapshots in either instance.
+    // All folder transactions and these revision counters run on the UI thread.
+    private static final Object FOLDER_STORAGE_LOCK=new Object();
+    private static volatile long folderRevision;
+    private static volatile long lastWorldTvFolderRevision;
+    private static volatile String lastWorldTvFolderId;
+    private long seenFolderRevision;
 
     private static boolean isWorldTvTransfer(Intent intent){
         return intent!=null && WORLD_TV_TRANSFER.equals(intent.getAction());
@@ -174,16 +189,51 @@ public class MainActivity extends Activity {
         return batch;
     }
 
+    private void finishWorldTvInput(){
+        worldTvHandled=true;
+        setIntent(new Intent(this,MainActivity.class));
+    }
+
     private void worldTvTransferMessage(String message){
         if(isDestroyed()||isFinishing())return;
+        finishWorldTvInput();
+        pendingWorldTvMessage=message;
         result.setText(message);
-        Toast.makeText(this,message,Toast.LENGTH_LONG).show();
+        resumeWorldTvTransfer();
+    }
+
+    // The original transfer ran while onCreate was still starting. Its
+    // callback could be discarded before the Activity became visible.
+    // Read only after onResume; retain a completed read until the next resume.
+    private void resumeWorldTvTransfer(){
+        if(!worldTvResumed||!visible||isDestroyed()||isFinishing())return;
+        if(pendingWorldTvMessage!=null){
+            String message=pendingWorldTvMessage;
+            pendingWorldTvMessage=null;
+            new android.app.AlertDialog.Builder(this)
+                .setTitle("World TV • M3U aktarımı").setMessage(message)
+                .setPositiveButton("Kapat",null).show();
+            return;
+        }
+        if(pendingWorldTvIntent!=null){
+            Intent intent=pendingWorldTvIntent;
+            pendingWorldTvIntent=null;
+            receiveWorldTvTransfer(intent);
+            return;
+        }
+        if(pendingWorldTvBatch==null)return;
+        WorldTvTransferBatch batch=pendingWorldTvBatch;
+        pendingWorldTvBatch=null;
+        if(batch.entries.isEmpty()){
+            preparingScan=false;
+            worldTvTransferMessage("Onaylı kamu yayıncısı adresi bulunamadı. Tarama başlatılmadı.");
+            return;
+        }
+        saveWorldTvTransferFolder(batch);
     }
 
     private void receiveWorldTvTransfer(Intent intent){
-        // Consume once; a normal Activity recreation must not enqueue it again.
-        if(!isWorldTvTransfer(intent))return;
-        setIntent(new Intent(this,MainActivity.class));
+        if(!isWorldTvTransfer(intent)||worldTvHandled)return;
         if(!WORLD_TV_PACKAGE.equals(getCallingPackage())){
             worldTvTransferMessage("World TV aktarım kaynağı doğrulanamadı.");return;
         }
@@ -196,8 +246,8 @@ public class MainActivity extends Activity {
                 Intent.FLAG_GRANT_READ_URI_PERMISSION)!=android.content.pm.PackageManager.PERMISSION_GRANTED){
             worldTvTransferMessage("World TV dosyasını okuma izni alınamadı.");return;
         }
-        if(preparingScan||ScanService.running||!storageOK){
-            worldTvTransferMessage("Önce mevcut işlemi tamamlayın. World TV dosyası değiştirilmedi.");return;
+        if(preparingScan||!storageOK){
+            worldTvTransferMessage("Mevcut kayıtlar veya işlem müsait değil. World TV dosyası değiştirilmedi.");return;
         }
         preparingScan=true;
         result.setText("World TV listesi kontrol ediliyor...");
@@ -207,85 +257,142 @@ public class MainActivity extends Activity {
             try(InputStream in=getContentResolver().openInputStream(uri)){
                 if(in==null)throw new IOException("World TV dosyası açılamadı.");
                 prepared=parseWorldTvTransfer(bounded(in,WORLD_TV_TRANSFER_LIMIT));
-            }catch(Exception e){error="World TV listesi okunamadı veya biçimi geçersiz.";}
+            }catch(SecurityException e){error="World TV dosyasının okuma izni reddedildi. Dosya İndirilenler'de korundu.";}
+            catch(IOException e){error="World TV listesi okunamadı veya biçimi geçersiz.";}
+            catch(Exception e){error="World TV aktarımı işlenemedi. Dosya İndirilenler'de korundu.";}
             final WorldTvTransferBatch batch=prepared;
             final String failure=error;
             runOnUiThread(()->{
-                if(isDestroyed()||isFinishing()||!visible){preparingScan=false;return;}
+                if(isDestroyed()||isFinishing()){preparingScan=false;return;}
                 if(failure!=null){preparingScan=false;worldTvTransferMessage(failure);return;}
-                if(batch.entries.isEmpty()){
-                    preparingScan=false;
-                    worldTvTransferMessage("Onaylı kamu yayıncısı adresi bulunamadı. Tarama başlatılmadı.");
-                    return;
-                }
-                android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this)
-                    .setTitle("World TV • M3U aktarımı")
-                    .setMessage("Onaylı kanal: "+batch.entries.size()+
-                        "\nTekrar: "+batch.duplicates+"\nKabul edilmeyen: "+batch.excluded+
-                        "\n\nYalnızca erişim ve test izniniz olan yayınları tarayın. "+
-                        "Mevcut kayıtlar korunur. Tamamlanan sıkı testin başarılı sonuçları tek M3U olarak İndirilenler'e kaydedilir.")
-                    .setNegativeButton("İptal",(d,w)->{preparingScan=false;renderFolders();})
-                    .setPositiveButton("Taramayı başlat",(d,w)->queueWorldTvTransfer(batch))
-                    .create();
-                dialog.setOnCancelListener(d->{preparingScan=false;renderFolders();});
-                dialog.show();
+                pendingWorldTvBatch=batch;
+                resumeWorldTvTransfer();
             });
         },"DilekciWorldTvRead").start();
     }
 
-    private void queueWorldTvTransfer(WorldTvTransferBatch batch){
-        if(!visible||isFinishing()||isDestroyed()){
-            preparingScan=false;return;
+    private static String worldTvFolderTitle(WorldTvTransferBatch batch){
+        LinkedHashSet<String> countries=new LinkedHashSet<>();
+        for(String entry:batch.entries.values()){
+            JSONObject meta=channelMetadata(entry);
+            if(meta!=null&&!meta.optString("country").isEmpty())countries.add(meta.optString("country"));
         }
-        result.setText("World TV birleşik tarama kuyruğu hazırlanıyor...");
-        new Thread(()->{
-            File temporary=null;
-            String error=null;
+        String name=countries.size()==1?new Locale("",countries.iterator().next()).getDisplayCountry(new Locale("tr","TR")):
+            countries.isEmpty()?"Kanal listesi":"Çoklu ülke";
+        return WORLD_TV_FOLDER_PREFIX+name;
+    }
+
+    private static final class WorldTvFolderReceipt {
+        final String id;
+        final boolean alreadySaved;
+        WorldTvFolderReceipt(String id,boolean alreadySaved){
+            this.id=id;this.alreadySaved=alreadySaved;
+        }
+    }
+
+    // Shared atomic transaction; the provider never starts an Activity or scan.
+    private static WorldTvFolderReceipt commitWorldTvFolder(android.content.Context context,
+                                                            WorldTvTransferBatch batch)throws IOException{
+        if(batch.entries.isEmpty())throw new IOException("Onaylı kanal bulunamadı.");
+        synchronized(FOLDER_STORAGE_LOCK){
+            LinkedHashMap<String,LinkedHashMap<String,String>> latest=readFolderStorage(context);
+            // Avoid duplicate folders on a lost reply or a manual retry.
+            for(Map.Entry<String,LinkedHashMap<String,String>> item:latest.entrySet()){
+                if(item.getKey().startsWith(WORLD_TV_FOLDER_PREFIX)&&item.getValue().equals(batch.entries))
+                    return new WorldTvFolderReceipt(item.getKey(),true);
+            }
+            String id=worldTvFolderTitle(batch)+" - "+new java.text.SimpleDateFormat("dd.MM HH:mm:ss",Locale.ROOT).format(new Date())+
+                " - "+UUID.randomUUID().toString().substring(0,8);
+            latest.put(id,new LinkedHashMap<>(batch.entries));
+            if(!writeFolderStorage(context,latest))throw new IOException("Klasör kaydedilemedi.");
+            lastWorldTvFolderId=id;
+            lastWorldTvFolderRevision=folderRevision+1;
+            folderRevision=lastWorldTvFolderRevision;
+            return new WorldTvFolderReceipt(id,false);
+        }
+    }
+
+    // Compatibility with sender #132; the new sender uses only the provider.
+    private void saveWorldTvTransferFolder(WorldTvTransferBatch batch){
+        if(!worldTvResumed||isFinishing()||isDestroyed()){
+            pendingWorldTvBatch=batch;
+            return;
+        }
+        try{
+            WorldTvFolderReceipt receipt=commitWorldTvFolder(this,batch);
+            if(refreshWorldTvFoldersFromDisk()){
+                selected.clear();selected.add(receipt.id);
+            }
+            preparingScan=false;finishWorldTvInput();setResult(RESULT_OK);
+            renderFolders();
+            result.append("\nWorld TV: "+batch.entries.size()+" kanal kaydedildi. Kalite testi bekleniyor.");
+            pendingWorldTvMessage="ÜLKELER VE KANALLAR bölümüne kaydedildi: "+worldTvFolderTitle(batch)+
+                "\nOnaylı kanal: "+batch.entries.size()+"\nKabul edilmeyen: "+batch.excluded+
+                "\n\nTarama otomatik başlatılmadı. Seçili listeyi KALİTE TESTİNİ BAŞLAT düğmesiyle tarayabilirsiniz.";
+            resumeWorldTvTransfer();
+        }catch(Exception e){
+            preparingScan=false;
+            worldTvTransferMessage("Klasör kaydedilemedi. Önceki kayıtlar ve World TV dosyası korundu.");
+        }
+    }
+
+    // Registered as a public static nested class in the manifest. All other
+    // ContentProvider operations are unsupported; only the verified World TV
+    // package may deliver a temporarily granted, existing Downloads M3U.
+    public static final class WorldTvInboxProvider extends android.content.ContentProvider {
+        private static final String METHOD="deliverApprovedM3u";
+        @Override public boolean onCreate(){return true;}
+
+        private static Bundle reply(boolean ok,String message,int accepted,int excluded,boolean already){
+            Bundle out=new Bundle();
+            out.putBoolean("saved",ok);out.putString("message",message);
+            out.putInt("accepted",accepted);out.putInt("excluded",excluded);
+            out.putBoolean("already_saved",already);
+            return out;
+        }
+
+        @Override public Bundle call(String method,String arg,Bundle extras){
+            if(!METHOD.equals(method)||!WORLD_TV_PACKAGE.equals(getCallingPackage()))
+                throw new SecurityException("Yetkisiz aktarım.");
+            if(extras==null)return reply(false,"Dosya adresi eksik.",0,0,false);
+            android.os.Parcelable supplied=extras.getParcelable("source_uri");
+            if(!(supplied instanceof Uri))return reply(false,"Dosya adresi geçersiz.",0,0,false);
+            Uri uri=(Uri)supplied;
+            List<String> path=uri.getPathSegments();
+            if(!"content".equals(uri.getScheme())||!"media".equals(uri.getAuthority())||
+               path.size()!=3||!"downloads".equals(path.get(1))||!path.get(2).matches("[0-9]+"))
+                return reply(false,"Yalnızca İndirilenler M3U dosyası kabul edilir.",0,0,false);
+            android.content.Context context=getContext();
+            if(context==null)return reply(false,"Scanner hazır değil.",0,0,false);
+            final long identity=android.os.Binder.clearCallingIdentity();
             try{
-                temporary=File.createTempFile("world_transfer_",".part",getFilesDir());
-                try(FileOutputStream stream=new FileOutputStream(temporary);
-                    BufferedWriter out=new BufferedWriter(new OutputStreamWriter(stream,StandardCharsets.UTF_8))){
-                    out.write("#EXTM3U\n");
-                    for(Map.Entry<String,String> row:batch.entries.entrySet()){
-                        out.write(extinfLine(row.getValue()));out.newLine();
-                        out.write(row.getKey());out.newLine();
-                    }
-                    out.flush();stream.getFD().sync();
+                // The sender grants only this individual MediaStore URI.
+                if(context.checkUriPermission(uri,android.os.Process.myPid(),android.os.Process.myUid(),
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION)!=android.content.pm.PackageManager.PERMISSION_GRANTED)
+                    return reply(false,"Dosya okuma izni doğrulanamadı.",0,0,false);
+                WorldTvTransferBatch batch;
+                try(InputStream in=context.getContentResolver().openInputStream(uri)){
+                    if(in==null)return reply(false,"Dosya açılamadı.",0,0,false);
+                    batch=parseWorldTvTransfer(bounded(in,WORLD_TV_TRANSFER_LIMIT));
                 }
-                synchronized(ScanService.QUEUE_LOCK){
-                    if(ScanService.running||ScanService.queueBuilders!=0||
-                       ScanService.waitingFiles(this).length!=0||ScanService.freshFiles(this).length!=0)
-                        throw new IOException("Önce mevcut veya bekleyen taramayı tamamlayın.");
-                    try(ScanStore store=new ScanStore(this)){
-                        if(store.hasPending())throw new IOException("Önce bekleyen taramayı tamamlayın.");
-                    }
-                    // Match the existing #163 merge-output protocol exactly.
-                    File ready=new File(getFilesDir(),"scan_new_"+System.currentTimeMillis()+
-                        "_merge_"+UUID.randomUUID()+".m3u");
-                    if(!temporary.renameTo(ready))throw new IOException("Aktarım kuyruğu kaydedilemedi.");
-                    temporary=null;
-                }
+                if(batch.entries.isEmpty())
+                    return reply(false,"Onaylı kamu yayıncısı adresi bulunamadı.",0,batch.excluded,false);
+                WorldTvFolderReceipt receipt=commitWorldTvFolder(context,batch);
+                return reply(true,receipt.alreadySaved?"Liste zaten kayıtlı.":"Ülkeler ve Kanallar bölümüne kaydedildi.",
+                    batch.entries.size(),batch.excluded,receipt.alreadySaved);
+            }catch(SecurityException e){
+                return reply(false,"Dosya okuma izni reddedildi.",0,0,false);
             }catch(Exception e){
-                error=e instanceof IOException && e.getMessage()!=null?e.getMessage():"Kuyruk kontrol edilemedi; kayıtlar korundu.";
-            }finally{if(temporary!=null)temporary.delete();}
-            final String failure=error;
-            runOnUiThread(()->{
-                preparingScan=false;
-                if(isDestroyed()||isFinishing())return;
-                if(failure!=null){worldTvTransferMessage(failure);return;}
-                setResult(RESULT_OK);
-                if(!visible){
-                    result.setText("World TV kuyruğu korundu. Uygulamayı açıp bekleyen taramaya devam edin.");
-                    return;
-                }
-                result.setText("World TV: "+batch.entries.size()+" kanal tek sonuç için kuyruğa alındı.");
-                try{
-                    Intent start=new Intent(this,ScanService.class).setAction(ScanService.START);
-                    if(android.os.Build.VERSION.SDK_INT>=26)startForegroundService(start);
-                    else startService(start);
-                }catch(Exception e){result.append("\nServis başlatılamadı; bekleyen kuyruk korundu.");}
-            });
-        },"DilekciWorldTvQueue").start();
+                return reply(false,"Dosya okunamadı veya kayıt tamamlanamadı.",0,0,false);
+            }finally{android.os.Binder.restoreCallingIdentity(identity);}
+        }
+        @Override public android.database.Cursor query(Uri u,String[] p,String sel,String[] args,String order){
+            throw new UnsupportedOperationException();
+        }
+        @Override public String getType(Uri uri){return null;}
+        @Override public Uri insert(Uri u,android.content.ContentValues v){throw new UnsupportedOperationException();}
+        @Override public int delete(Uri u,String sel,String[] args){throw new UnsupportedOperationException();}
+        @Override public int update(Uri u,android.content.ContentValues v,String sel,String[] args){throw new UnsupportedOperationException();}
     }
 
     @Override protected void onNewIntent(Intent intent){
@@ -435,10 +542,20 @@ public class MainActivity extends Activity {
         root.addView(layout,new LinearLayout.LayoutParams(0,-1, 4));
         LinearLayout right=new LinearLayout(this); right.setOrientation(LinearLayout.VERTICAL); right.setPadding(12,20,12,12);
         addText(right,"CANLI TV ÖNİZLEME",20); preview=new android.view.SurfaceView(this); preview.getHolder().addCallback(new android.view.SurfaceHolder.Callback(){ public void surfaceCreated(android.view.SurfaceHolder h){if(visible)ScanService.setPreview(h.getSurface());} public void surfaceChanged(android.view.SurfaceHolder h,int f,int w,int z){if(visible)ScanService.setPreview(h.getSurface());} public void surfaceDestroyed(android.view.SurfaceHolder h){ScanService.setPreview(null);} }); right.addView(preview,new LinearLayout.LayoutParams(-1,0,1)); status=addText(right,"Tarama bekleniyor",18);
-        root.addView(right,new LinearLayout.LayoutParams(0,-1,6)); setContentView(root); loadFolders(); renderFolders(); command.requestFocus();
+        root.addView(right,new LinearLayout.LayoutParams(0,-1,6)); setContentView(root); loadFolders();
+        // Keep the latest transferred folder ready for manual selection after a cold start.
+        if(storageOK&&selected.isEmpty())for(String id:saved.keySet())
+            if(id.startsWith(WORLD_TV_FOLDER_PREFIX)){selected.clear();selected.add(id);}
+        renderFolders(); command.requestFocus();
         if(isWorldTvTransfer(getIntent())){
-            if(state==null)receiveWorldTvTransfer(getIntent());
-            else setIntent(new Intent(this,MainActivity.class));
+            worldTvHandled=state!=null&&state.getBoolean(WORLD_TV_HANDLED_STATE,false);
+            if(worldTvHandled){
+                setIntent(new Intent(this,MainActivity.class));
+                result.setText("World TV aktarımı yeniden başlatılmadı; önceki işlem korundu.");
+            }else{
+                pendingWorldTvIntent=getIntent();
+                result.setText("World TV dosya aktarımı bekleniyor...");
+            }
         }else if(state==null && !ScanService.running) showStartup(root,command);
     }
 
@@ -578,12 +695,14 @@ public class MainActivity extends Activity {
         }
     }
     private void chooseScanMode(){
+        syncWorldTvFoldersIfNeeded();
         StringBuilder labels=new StringBuilder();
-        long count=0;int lists=0;
+        long count=0;int lists=0;boolean transferredOnly=true;
         for(String id:selected){
             Map<String,String> entries=saved.get(id);
             if(entries==null)continue;
             count+=entries.size();lists++;
+            if(!id.startsWith(WORLD_TV_FOLDER_PREFIX))transferredOnly=false;
             if(lists<=5)labels.append("\n• ").append(id).append(" (").append(entries.size()).append(")");
         }
         if(lists>5)labels.append("\n+ ").append(lists-5).append(" liste");
@@ -592,7 +711,11 @@ public class MainActivity extends Activity {
         android.app.AlertDialog.Builder dialog=new android.app.AlertDialog.Builder(this)
             .setTitle("Tarama seçimi").setMessage(message).setNegativeButton("İptal",null)
             .setNeutralButton("Bekleyene devam et",(d,w)->startScan(true));
-        if(lists>0)dialog.setPositiveButton("Yeni listeyle başlat",(d,w)->startScan(false,true));
+        final boolean singleTransferResult=lists>0&&transferredOnly;
+        if(lists>0)dialog.setPositiveButton("Yeni listeyle başlat",(d,w)->{
+            if(singleTransferResult)startScan(false,true,true);
+            else startScan(false,true);
+        });
         dialog.show();
     }
     private void startScan(){startScan(false);}
@@ -791,6 +914,20 @@ public class MainActivity extends Activity {
     }
     private final Runnable refresh=new Runnable(){public void run(){if(!visible)return;String next=ScanService.status;if(!android.text.TextUtils.equals(status.getText(),next))status.setText(next);timer.postDelayed(this,1000);}};
     @Override protected void onStart(){super.onStart();visible=true;if(preview.getHolder().getSurface().isValid())ScanService.setPreview(preview.getHolder().getSurface());timer.post(refresh);}
+    @Override protected void onResume(){
+        super.onResume();
+        worldTvResumed=true;
+        syncWorldTvFoldersIfNeeded();
+        resumeWorldTvTransfer();
+    }
+    @Override protected void onPause(){
+        worldTvResumed=false;
+        super.onPause();
+    }
+    @Override protected void onSaveInstanceState(Bundle state){
+        state.putBoolean(WORLD_TV_HANDLED_STATE,worldTvHandled);
+        super.onSaveInstanceState(state);
+    }
     @Override protected void onStop(){visible=false;timer.removeCallbacks(refresh);ScanService.setPreview(null);super.onStop();}
 
     private String normalize(String value) {
@@ -817,30 +954,68 @@ public class MainActivity extends Activity {
     private final LinkedHashMap<String,LinkedHashMap<String,String>> saved=new LinkedHashMap<>();
     private final LinkedHashSet<String> selected=new LinkedHashSet<>();
     private boolean storageOK=true;
-    private void loadFolders(){
-        android.util.AtomicFile file=new android.util.AtomicFile(new File(getFilesDir(),"folders75.json"));
-        if(!file.getBaseFile().exists()&&!new File(getFilesDir(),"folders75.json.bak").exists())return;
+    private void syncWorldTvFoldersIfNeeded(){
+        if(preparingScan||seenFolderRevision==folderRevision)return;
+        long previous=seenFolderRevision;
+        if(refreshWorldTvFoldersFromDisk()){
+            if(previous<lastWorldTvFolderRevision&&lastWorldTvFolderId!=null&&saved.containsKey(lastWorldTvFolderId)){
+                selected.clear();selected.add(lastWorldTvFolderId);
+            }
+            renderFolders();
+        }
+    }
+    private boolean refreshWorldTvFoldersFromDisk(){
+        if(!storageOK)return false;
+        LinkedHashMap<String,LinkedHashMap<String,String>> backup=new LinkedHashMap<>(saved);
+        saved.clear();
+        loadFolders();
+        if(!storageOK){
+            saved.clear();saved.putAll(backup);
+            return false;
+        }
+        selected.retainAll(saved.keySet());
+        return true;
+    }
+    private static LinkedHashMap<String,LinkedHashMap<String,String>> readFolderStorage(android.content.Context context)throws IOException{
+        android.util.AtomicFile file=new android.util.AtomicFile(new File(context.getFilesDir(),"folders75.json"));
         LinkedHashMap<String,LinkedHashMap<String,String>> loaded=new LinkedHashMap<>();
+        if(!file.getBaseFile().exists()&&!new File(context.getFilesDir(),"folders75.json.bak").exists())return loaded;
         try(FileInputStream in=file.openRead();android.util.JsonReader reader=new android.util.JsonReader(new InputStreamReader(in,StandardCharsets.UTF_8))){
             if(in.getChannel().size()>64L*1024*1024)throw new IOException("Boyut sınırı");
             reader.beginObject();while(reader.hasNext()){
                 String id=reader.nextName();LinkedHashMap<String,String> entries=new LinkedHashMap<>();
                 reader.beginObject();while(reader.hasNext()){String url=reader.nextName();entries.put(url,reader.nextString());}reader.endObject();loaded.put(id,entries);
             }reader.endObject();if(reader.peek()!=android.util.JsonToken.END_DOCUMENT)throw new IOException("Liste biçimi");
-            saved.putAll(loaded);
-        }catch(Exception e){storageOK=false;result.setText("Klasör dosyası okunamadı; üzerine yazılmayacak.");}
+        }
+        return loaded;
     }
-    private boolean persist(){
-        if(!storageOK)return false;
-        android.util.AtomicFile file=new android.util.AtomicFile(new File(getFilesDir(),"folders75.json"));FileOutputStream out=null;
+    private static boolean writeFolderStorage(android.content.Context context,LinkedHashMap<String,LinkedHashMap<String,String>> folders){
+        android.util.AtomicFile file=new android.util.AtomicFile(new File(context.getFilesDir(),"folders75.json"));FileOutputStream out=null;
         try{
             out=file.startWrite();final FileOutputStream target=out;
             OutputStream limited=new OutputStream(){long count;public void write(int b)throws IOException{if(++count>64L*1024*1024)throw new IOException("Boyut sınırı");target.write(b);}public void write(byte[] b,int off,int len)throws IOException{if(count+len>64L*1024*1024)throw new IOException("Boyut sınırı");target.write(b,off,len);count+=len;}public void flush()throws IOException{target.flush();}};
             android.util.JsonWriter writer=new android.util.JsonWriter(new BufferedWriter(new OutputStreamWriter(limited,StandardCharsets.UTF_8)));
-            writer.beginObject();for(Map.Entry<String,LinkedHashMap<String,String>> folder:saved.entrySet()){
+            writer.beginObject();for(Map.Entry<String,LinkedHashMap<String,String>> folder:folders.entrySet()){
                 writer.name(folder.getKey()).beginObject();for(Map.Entry<String,String> e:folder.getValue().entrySet())writer.name(e.getKey()).value(e.getValue());writer.endObject();
-            }writer.endObject();writer.flush();file.finishWrite(out);return true;
+            }writer.endObject();writer.flush();file.finishWrite(out);
+            return true;
         }catch(Exception e){if(out!=null)file.failWrite(out);return false;}
+    }
+    private void loadFolders(){
+        synchronized(FOLDER_STORAGE_LOCK){
+            try{
+                saved.putAll(readFolderStorage(this));
+                seenFolderRevision=folderRevision;
+            }catch(Exception e){storageOK=false;result.setText("Klasör dosyası okunamadı; üzerine yazılmayacak.");}
+        }
+    }
+    private boolean persist(){
+        synchronized(FOLDER_STORAGE_LOCK){
+            if(!storageOK||seenFolderRevision!=folderRevision)return false;
+            if(!writeFolderStorage(this,saved))return false;
+            seenFolderRevision=++folderRevision;
+            return true;
+        }
     }
     private void addFolder(String title,LinkedHashMap<String,String> entries){
         addFolderOwned(title,new LinkedHashMap<>(entries));
@@ -1025,6 +1200,7 @@ public class MainActivity extends Activity {
     }
     private void showCountryBrowser(){showCountryBrowser(null);}
     private void showCountryBrowser(String preferredLabel){
+        syncWorldTvFoldersIfNeeded();
         if(!storageOK){Toast.makeText(this,"Klasörler okunamadı.",Toast.LENGTH_LONG).show();return;}
         if(countryBrowserPreparing)return;
         // Only copy folder references on the UI thread. Published channel maps are never mutated.
