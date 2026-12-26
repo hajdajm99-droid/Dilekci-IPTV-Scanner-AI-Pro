@@ -1076,11 +1076,55 @@ public class MainActivity extends Activity {
         if(ids.isEmpty()){Toast.makeText(this,"Silinecek liste seçin.",Toast.LENGTH_SHORT).show();return;}
         new android.app.AlertDialog.Builder(this).setTitle("Seçilen klasörler silinsin mi?").setMessage("Dışa aktarılan M3U dosyaları silinmez.").setNegativeButton("İptal",null).setPositiveButton("Sil",(d,w)->{LinkedHashMap<String,LinkedHashMap<String,String>> backup=new LinkedHashMap<>(saved);for(String id:ids)saved.remove(id);if(!persist()){saved.clear();saved.putAll(backup);result.setText("Silme kaydedilemedi.");return;}selected.removeAll(ids);renderFolders();if(after!=null)after.run();}).show();
     }
-    // PocketPal: only the configured local endpoint; never follow redirects.
-    private static final String AI_BASE="http://192.168.1.102:8080";
-    private volatile String aiKey="";
+    // PocketPal connection: one saved address/key pair, editable in AI settings.
+    // The old endpoint remains the initial default for existing FINAL 166 installations.
+    private static final String AI_DEFAULT_BASE="http://192.168.1.102:8080";
+    private static final String AI_LOCAL_HTTP_HOST="pocketpal-local.invalid";
     private static final String AI_ALIAS="pocketpal_api_v10";
+    private static final class AiConnection {
+        final String base,key;
+        AiConnection(String base,String key){this.base=base;this.key=key;}
+    }
+    private volatile AiConnection aiConnection=new AiConnection(AI_DEFAULT_BASE,"");
+    private boolean aiConnectionTestBusy=false;
     private android.content.SharedPreferences aiPrefs(){return getSharedPreferences("pocketpal_settings_v10",MODE_PRIVATE);}
+
+    // Accept canonical private IPv4 addresses only. Reject DNS names, public IPs,
+    // userinfo, query/fragment, invalid ports and non-PocketPal paths.
+    private static byte[] aiLocalIp(String host) throws IOException {
+        if(host==null||!host.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}"))throw new IOException("Yerel IP gerekli.");
+        String[] parts=host.split("\\.");
+        int[] nums=new int[4];byte[] ip=new byte[4];
+        for(int i=0;i<4;i++){
+            nums[i]=Integer.parseInt(parts[i]);
+            if(nums[i]>255||!Integer.toString(nums[i]).equals(parts[i]))throw new IOException("IP geçersiz.");
+            ip[i]=(byte)nums[i];
+        }
+        if(!(nums[0]==10||nums[0]==192&&nums[1]==168||nums[0]==172&&nums[1]>=16&&nums[1]<=31||
+            nums[0]==127&&nums[1]==0&&nums[2]==0&&nums[3]==1))throw new IOException("Yalnızca yerel IP kabul edilir.");
+        return ip;
+    }
+    private static String normalizeAiBase(String value){
+        try{
+            String input=value.trim();
+            if(input.isEmpty())return null;
+            if(!input.contains("://"))input="http://"+input;
+            java.net.URI uri=new java.net.URI(input);
+            String scheme=uri.getScheme(),host=uri.getHost(),path=uri.getRawPath();
+            if(!"http".equals(scheme)&&!"https".equals(scheme))return null;
+            aiLocalIp(host);
+            if(uri.getRawUserInfo()!=null||uri.getRawQuery()!=null||uri.getRawFragment()!=null||
+                !(path==null||path.isEmpty()||path.equals("/")||path.equals("/v1")||path.equals("/v1/")||path.equals("/v1/chat/completions")))return null;
+            int port=uri.getPort();
+            if(port<1||port>65535)return null;
+            return scheme+"://"+host+":"+port;
+        }catch(Exception e){return null;}
+    }
+    private static boolean validAiKey(String key){
+        if(key==null||key.isEmpty()||key.length()>512)return false;
+        for(int i=0;i<key.length();i++)if(key.charAt(i)<33||key.charAt(i)>126)return false;
+        return true;
+    }
     private javax.crypto.SecretKey aiStorageKey(boolean create) throws Exception {
         java.security.KeyStore ks=java.security.KeyStore.getInstance("AndroidKeyStore");ks.load(null);
         java.security.Key existing=ks.getKey(AI_ALIAS,null);
@@ -1094,66 +1138,140 @@ public class MainActivity extends Activity {
         return gen.generateKey();
     }
     private void loadAiSettings(){
+        String base=AI_DEFAULT_BASE;
         try{
+            String stored=aiPrefs().getString("base",AI_DEFAULT_BASE);
+            if(stored.isEmpty()){aiConnection=new AiConnection("","");return;}
+            base=normalizeAiBase(stored);
+            if(base==null){aiConnection=new AiConnection("","");return;}
             String encrypted=aiPrefs().getString("secret","");
-            if(encrypted.isEmpty()||!AI_BASE.equals(aiPrefs().getString("base","")))return;
+            if(encrypted.isEmpty()){aiConnection=new AiConnection(base,"");return;}
+            int version=aiPrefs().getInt("secret_format",1);
+            if(version!=2&&(version!=1||!AI_DEFAULT_BASE.equals(base)))throw new IOException("Eski anahtar adresi geçersiz.");
             javax.crypto.Cipher cipher=javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(javax.crypto.Cipher.DECRYPT_MODE,aiStorageKey(false),new javax.crypto.spec.GCMParameterSpec(128,android.util.Base64.decode(aiPrefs().getString("iv",""),android.util.Base64.NO_WRAP)));
-            aiKey=new String(cipher.doFinal(android.util.Base64.decode(encrypted,android.util.Base64.NO_WRAP)),StandardCharsets.UTF_8);
-        }catch(Exception e){aiKey="";Toast.makeText(this,"AI anahtarı okunamadı; yeniden girin.",Toast.LENGTH_LONG).show();}
+            if(version==2)cipher.updateAAD(base.getBytes(StandardCharsets.UTF_8));
+            String key=new String(cipher.doFinal(android.util.Base64.decode(encrypted,android.util.Base64.NO_WRAP)),StandardCharsets.UTF_8);
+            if(!validAiKey(key))throw new IOException("Anahtar geçersiz.");
+            aiConnection=new AiConnection(base,key);
+            // Keep old records readable without rewriting on startup.
+            // The next explicit save uses address-bound encryption.
+        }catch(Exception e){
+            aiConnection=new AiConnection(base==null?"":base,"");
+            Toast.makeText(this,"AI anahtarı okunamadı; yeniden girin.",Toast.LENGTH_LONG).show();
+        }
     }
-    private boolean saveAiSettings(String secret){
+    private boolean saveAiSettings(AiConnection connection){
         try{
+            if(!connection.base.equals(normalizeAiBase(connection.base))||!validAiKey(connection.key))return false;
             javax.crypto.Cipher cipher=javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(javax.crypto.Cipher.ENCRYPT_MODE,aiStorageKey(true));
-            String encrypted=android.util.Base64.encodeToString(cipher.doFinal(secret.getBytes(StandardCharsets.UTF_8)),android.util.Base64.NO_WRAP);
-            return aiPrefs().edit().putString("base",AI_BASE).putString("secret",encrypted).putString("iv",android.util.Base64.encodeToString(cipher.getIV(),android.util.Base64.NO_WRAP)).commit();
+            cipher.updateAAD(connection.base.getBytes(StandardCharsets.UTF_8));
+            String encrypted=android.util.Base64.encodeToString(cipher.doFinal(connection.key.getBytes(StandardCharsets.UTF_8)),android.util.Base64.NO_WRAP);
+            return aiPrefs().edit().putString("base",connection.base).putString("secret",encrypted)
+                .putString("iv",android.util.Base64.encodeToString(cipher.getIV(),android.util.Base64.NO_WRAP))
+                .putInt("secret_format",2).commit();
         }catch(Exception e){return false;}
     }
+    private void clearAiConnection(boolean keepAddress){
+        String base=keepAddress?aiConnection.base:"";
+        if(aiPrefs().edit().remove("secret").remove("iv").remove("secret_format").putString("base",base).commit()){
+            aiConnection=new AiConnection(base,"");
+            result.setText(keepAddress?"Normal arama etkin. AI anahtarı silindi.":"AI adresi ve anahtarı silindi.");
+        }else result.setText("AI ayarı silinemedi.");
+    }
+    private void confirmClearAiConnection(boolean keepAddress){
+        new android.app.AlertDialog.Builder(this).setTitle(keepAddress?"API anahtarını sil":"AI bağlantısını sil")
+            .setMessage(keepAddress?"Sunucu adresi korunur, yalnızca AI anahtarı kaldırılır.":"Yalnızca kayıtlı AI adresi ve anahtarı kaldırılır. Kanal ve tarama kayıtları korunur.")
+            .setNegativeButton("İptal",null).setPositiveButton("Sil",(d,w)->clearAiConnection(keepAddress)).show();
+    }
     private void showAiSettings(){
-        LinearLayout fields=new LinearLayout(this); fields.setOrientation(LinearLayout.VERTICAL);
-        EditText server=new EditText(this);server.setSingleLine(true);server.setText(AI_BASE);server.setEnabled(false);fields.addView(server);
-        EditText key=new EditText(this);key.setSingleLine(true);key.setInputType(129);key.setHint("PocketPal API anahtarı");key.setText(aiKey);fields.addView(key);
-        new android.app.AlertDialog.Builder(this).setTitle("AI AYARLARI")
-            .setMessage("Yalnızca güvenilir ev Wi-Fi ağı. HTTP şifreli değildir. Anahtar cihazda şifreli saklanır. AI kapat seçeneği kayıtlı anahtarı siler.")
+        if(aiConnectionTestBusy){Toast.makeText(this,"AI bağlantı testi devam ediyor.",Toast.LENGTH_SHORT).show();return;}
+        final AiConnection before=aiConnection;
+        LinearLayout fields=new LinearLayout(this);fields.setOrientation(LinearLayout.VERTICAL);
+        EditText server=new EditText(this);server.setSingleLine(true);server.setHint("http://192.168.x.x:8080");server.setText(before.base);fields.addView(server);
+        EditText key=new EditText(this);key.setSingleLine(true);key.setInputType(129);
+        key.setHint(before.key.isEmpty()?"PocketPal API anahtarı":"Anahtar kayıtlı • değiştirmek için gir");key.setSaveEnabled(false);
+        if(android.os.Build.VERSION.SDK_INT>=26)key.setImportantForAutofill(android.view.View.IMPORTANT_FOR_AUTOFILL_NO);
+        fields.addView(key);
+        Button reset=new Button(this);reset.setText("IP VE ANAHTARI SİL");fields.addView(reset);
+        android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this).setTitle("AI AYARLARI")
+            .setMessage("IP ve port düzenlenebilir. Aynı adres için anahtarı boş bırakırsanız mevcut anahtar korunur. Yeni adreste anahtarı bir kez yeniden girin. HTTP yalnızca kendi güvenilir yerel ağınızda kullanılmalıdır; şifreli değildir.")
             .setView(fields).setNegativeButton("İptal",null)
-            .setNeutralButton("AI kapat",(d,w)->{if(aiPrefs().edit().clear().commit()){aiKey="";result.setText("Normal arama etkin. AI anahtarı silindi.");}else result.setText("AI ayarı silinemedi.");})
-            .setPositiveButton("Bağlantıyı test et",(d,w)->{
-                String base=server.getText().toString().trim().replaceAll("/+$", "");
-                String secret=key.getText().toString().trim();
-                if(!AI_BASE.equals(base)||secret.isEmpty()||secret.length()>512||secret.contains("\n")||secret.contains("\r")){
-                    result.setText("Yerel sunucu adresini ve API anahtarını kontrol edin.");return;
-                }
-                if(!saveAiSettings(secret)){result.setText("AI anahtarı güvenli şekilde kaydedilemedi.");return;}
-                aiKey=secret;result.setText("AI ayarları kaydedildi. Bağlantı test ediliyor...");
-                new Thread(()->{
-                    String report;
+            .setNeutralButton("AI kapat",(d,w)->confirmClearAiConnection(true))
+            .setPositiveButton("Kaydet ve test et",null).create();
+        dialog.setOnDismissListener(d->key.getText().clear());
+        dialog.show();
+        if(dialog.getWindow()!=null)dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+        reset.setOnClickListener(v->{dialog.dismiss();confirmClearAiConnection(false);});
+        dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            String base=normalizeAiBase(server.getText().toString());
+            String entered=key.getText().toString().trim();
+            if(base==null){server.setError("Yerel IPv4 adresi ve port girin.");return;}
+            String secret=entered.isEmpty()&&base.equals(before.base)?before.key:entered;
+            if(!validAiKey(secret)){key.setError("Geçerli API anahtarını girin (yeni adres için gerekli).");return;}
+            AiConnection saved=new AiConnection(base,secret);
+            if(!saveAiSettings(saved)){result.setText("AI ayarları güvenli şekilde kaydedilemedi.");return;}
+            aiConnection=saved;
+            dialog.dismiss();aiConnectionTestBusy=true;
+            result.setText("AI ayarları kalıcı kaydedildi. Bağlantı test ediliyor...");
+            new Thread(()->{
+                String report;
+                try {
+                    JSONArray models=aiRequest("/v1/models",null,saved).getJSONArray("data");
+                    if(models.length()==0)throw new IOException("Sunucu erişilebilir fakat model yüklü değil.");
                     try {
-                        JSONArray models=aiRequest("/v1/models",null,secret).getJSONArray("data");
-                        if(models.length()==0)throw new IOException("Sunucu erişilebilir fakat model yüklü değil.");
-                        try {
-                            String code=askCountry("Meksika");
-                            report="MX".equals(code)?"AI bağlantısı başarılı. Model testi: MX.":"Sunucu ve model listesi başarılı; ülke cevabı yanlış.";
-                        } catch(Exception e){report="Model listesi başarılı; cevap testi: "+aiError(e);}
-                    } catch(Exception e){report="AI sunucu testi: "+aiError(e);}
-                    final String message=report;
-                    runOnUiThread(()->{if(!isDestroyed()&&!isFinishing())result.setText(message);});
-                }).start();
-            }).show();
+                        String code=askCountry("Meksika",saved);
+                        report="MX".equals(code)?"AI bağlantısı başarılı. Model testi: MX.":"Sunucu ve model listesi başarılı; ülke cevabı yanlış.";
+                    }catch(Exception e){report="Model listesi başarılı; cevap testi: "+aiError(e);}
+                }catch(Exception e){report="AI sunucu testi: "+aiError(e);}
+                final String message=report;
+                runOnUiThread(()->{aiConnectionTestBusy=false;if(!isDestroyed()&&!isFinishing())result.setText(message);});
+            }).start();
+        });
     }
-    private JSONObject aiRequest(String path,JSONObject payload,String key) throws Exception {
-        return aiRequest(path,payload,key,20000);
+    private JSONObject aiRequest(String path,JSONObject payload,AiConnection connection) throws Exception {
+        return aiRequest(path,payload,connection,20000);
     }
-    private JSONObject aiRequest(String path,JSONObject payload,String key,int readTimeoutMs) throws Exception {
-        java.net.HttpURLConnection c=(java.net.HttpURLConnection)new URL(AI_BASE+path).openConnection(java.net.Proxy.NO_PROXY);
-        c.setInstanceFollowRedirects(false);c.setConnectTimeout(3500);c.setReadTimeout(readTimeoutMs);c.setUseCaches(false);
-        c.setRequestProperty("Authorization","Bearer "+key);
-        try{
-            if(payload!=null){c.setRequestMethod("POST");c.setDoOutput(true);c.setRequestProperty("Content-Type","application/json");try(OutputStream out=c.getOutputStream()){out.write(payload.toString().getBytes(StandardCharsets.UTF_8));}}
-            int http=c.getResponseCode();
-            if(http!=200)throw new IOException("HTTP "+http);
-            try(InputStream in=c.getInputStream()){return new JSONObject(new String(bounded(in,256*1024),StandardCharsets.UTF_8));}
-        }finally{c.disconnect();}
+    private JSONObject aiRequest(String path,JSONObject payload,AiConnection connection,int readTimeoutMs) throws Exception {
+        if(connection!=aiConnection||!connection.base.equals(normalizeAiBase(connection.base))||!validAiKey(connection.key))
+            throw new IOException("AI kapalı veya bağlantı ayarı değişti.");
+        if(!path.equals("/v1/models")&&!path.equals("/v1/chat/completions"))throw new IOException("AI API yolu geçersiz.");
+        // Keep the original proven transport for the existing endpoint, and normal TLS for HTTPS.
+        if(connection.base.equals(AI_DEFAULT_BASE)||connection.base.startsWith("https://")){
+            java.net.HttpURLConnection c=(java.net.HttpURLConnection)new URL(connection.base+path).openConnection(java.net.Proxy.NO_PROXY);
+            c.setInstanceFollowRedirects(false);c.setConnectTimeout(3500);c.setReadTimeout(readTimeoutMs);c.setUseCaches(false);
+            c.setRequestProperty("Authorization","Bearer "+connection.key);
+            try{
+                if(payload!=null){c.setRequestMethod("POST");c.setDoOutput(true);c.setRequestProperty("Content-Type","application/json");try(OutputStream out=c.getOutputStream()){out.write(payload.toString().getBytes(StandardCharsets.UTF_8));}}
+                int http=c.getResponseCode();
+                if(http!=200)throw new IOException("HTTP "+http);
+                try(InputStream in=c.getInputStream()){return new JSONObject(new String(bounded(in,256*1024),StandardCharsets.UTF_8));}
+            }finally{c.disconnect();}
+        }
+        // This reserved hostname is explicitly permitted only in the app network configuration.
+        // Its per-request DNS resolver maps exclusively to the user-selected private IPv4.
+        // No system DNS, public hosts, proxy, redirect or global cleartext opt-in is used.
+        URL endpoint=new URL(connection.base);
+        final java.net.InetAddress local=java.net.InetAddress.getByAddress(aiLocalIp(endpoint.getHost()));
+        okhttp3.OkHttpClient client=new okhttp3.OkHttpClient.Builder()
+            .dns(host->{if(!AI_LOCAL_HTTP_HOST.equals(host))throw new java.net.UnknownHostException("Yerel AI adresi değil.");return Collections.singletonList(local);})
+            .proxy(java.net.Proxy.NO_PROXY).followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
+            .connectTimeout(3500,java.util.concurrent.TimeUnit.MILLISECONDS)
+            .readTimeout(readTimeoutMs,java.util.concurrent.TimeUnit.MILLISECONDS)
+            .writeTimeout(20000,java.util.concurrent.TimeUnit.MILLISECONDS)
+            .connectionPool(new okhttp3.ConnectionPool(0,1,java.util.concurrent.TimeUnit.SECONDS)).build();
+        okhttp3.Request.Builder request=new okhttp3.Request.Builder()
+            .url("http://"+AI_LOCAL_HTTP_HOST+":"+endpoint.getPort()+path)
+            .header("Host",endpoint.getHost()+":"+endpoint.getPort())
+            .header("Authorization","Bearer "+connection.key);
+        if(payload!=null)request.post(okhttp3.RequestBody.create(okhttp3.MediaType.parse("application/json"),payload.toString()));
+        try(okhttp3.Response response=client.newCall(request.build()).execute()){
+            if(response.code()!=200)throw new IOException("HTTP "+response.code());
+            okhttp3.ResponseBody body=response.body();
+            if(body==null)throw new IOException("Boş AI yanıtı");
+            try(InputStream in=body.byteStream()){return new JSONObject(new String(bounded(in,256*1024),StandardCharsets.UTF_8));}
+        }finally{client.connectionPool().evictAll();}
     }
     private String aiError(Exception e){
         if(e instanceof java.net.SocketTimeoutException)return "Zaman aşımı.";
@@ -1170,14 +1288,17 @@ public class MainActivity extends Activity {
         return "Bağlantı veya API hatası: "+e.getClass().getSimpleName();
     }
     private String askCountry(String query) throws Exception {
-        String key=aiKey;if(key.isEmpty())throw new IOException("AI disabled");
-        JSONArray models=aiRequest("/v1/models",null,key).getJSONArray("data");
+        return askCountry(query,aiConnection);
+    }
+    private String askCountry(String query,AiConnection connection) throws Exception {
+        if(connection.key.isEmpty())throw new IOException("AI disabled");
+        JSONArray models=aiRequest("/v1/models",null,connection).getJSONArray("data");
         String model=models.getJSONObject(0).getString("id");
         JSONArray messages=new JSONArray();
         messages.put(new JSONObject().put("role","system").put("content","Identify the country in the user text. Return only its ISO 3166-1 alpha-2 code, or UNKNOWN. Example: Meksika -> MX."));
         messages.put(new JSONObject().put("role","user").put("content",query));
         JSONObject payload=new JSONObject().put("model",model).put("messages",messages).put("temperature",0).put("max_tokens",12).put("stream",false);
-        String code=aiRequest("/v1/chat/completions",payload,key).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content").trim().toUpperCase(Locale.ROOT);
+        String code=aiRequest("/v1/chat/completions",payload,connection).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content").trim().toUpperCase(Locale.ROOT);
         if(!Arrays.asList(Locale.getISOCountries()).contains(code))throw new IOException("Model geçerli ülke kodu döndürmedi.");
         return code;
     }
@@ -1736,8 +1857,8 @@ public class MainActivity extends Activity {
         if(done<total)summary.append("Tarama henüz tamamlanmamış; kalan kanallar değerlendirilmiyor.\n");
         return summary.toString().trim();
     }
-    private String askAiReport(Map<String,Integer> counts,String key)throws Exception{
-        JSONArray models=aiRequest("/v1/models",null,key).getJSONArray("data");
+    private String askAiReport(Map<String,Integer> counts,AiConnection connection)throws Exception{
+        JSONArray models=aiRequest("/v1/models",null,connection).getJSONArray("data");
         if(models.length()==0)throw new IOException("Sunucu erişilebilir fakat model yüklü değil.");
         String model=models.getJSONObject(0).getString("id");
         boolean modern=counts.containsKey("Sıkı testi geçen (ham)");
@@ -1748,7 +1869,7 @@ public class MainActivity extends Activity {
         messages.put(new JSONObject().put("role","system").put("content","Türkçe iki kısa cümleyle sayıları yorumla. Ölçülmeyen nedenleri kesinleştirme."));
         messages.put(new JSONObject().put("role","user").put("content",numeric));
         JSONObject payload=new JSONObject().put("model",model).put("messages",messages).put("temperature",0).put("max_tokens",48).put("stream",false);
-        String answer=aiRequest("/v1/chat/completions",payload,key,180000).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content").trim();
+        String answer=aiRequest("/v1/chat/completions",payload,connection,180000).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content").trim();
         if(answer.isEmpty())throw new IOException("Boş AI yanıtı");
         return answer.length()>4000?answer.substring(0,4000):answer;
     }
@@ -1757,7 +1878,8 @@ public class MainActivity extends Activity {
         final LinkedHashMap<String,Integer> counts;
         try{counts=aiReportCounts(report);}catch(Exception e){Toast.makeText(this,"Rapor sayaçları okunamadı.",Toast.LENGTH_SHORT).show();return;}
         String local=localAiReportSummary(counts);
-        final String key=aiKey;
+        final AiConnection connection=aiConnection;
+        final String key=connection.key;
         ScrollView scroll=new ScrollView(this);scroll.setFocusable(true);scroll.setFocusableInTouchMode(true);
         scroll.setBackgroundColor(Color.rgb(15,23,42));scroll.setFillViewport(true);
         TextView text=new TextView(this);text.setTextColor(Color.WHITE);text.setTextSize(15);text.setPadding(dp(16),dp(12),dp(16),dp(12));
@@ -1784,7 +1906,7 @@ public class MainActivity extends Activity {
         new Thread(()->{
             String analysis;
             long started=android.os.SystemClock.elapsedRealtime();
-            try{analysis="\n\nPOCKETPAL AI YORUMU (öneri, kesin teşhis değil)\n"+askAiReport(counts,key);}
+            try{analysis="\n\nPOCKETPAL AI YORUMU (öneri, kesin teşhis değil)\n"+askAiReport(counts,connection);}
             catch(Exception e){
                 String detail=aiError(e), raw=e.getMessage();
                 if(raw!=null){String lower=raw.toLowerCase(Locale.ROOT);
