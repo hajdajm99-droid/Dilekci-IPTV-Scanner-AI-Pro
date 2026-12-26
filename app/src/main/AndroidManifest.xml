@@ -1,4 +1,3 @@
-
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET"/>
@@ -22,6 +21,12 @@
         android:theme="@android:style/Theme.Material.NoActionBar"
         android:allowBackup="false"
         android:networkSecurityConfig="@xml/network_security_config">
+
+        <provider
+            android:name=".MainActivity$WorldTvInboxProvider"
+            android:authorities="com.dilekci.scanner.ai.pro.worldtv.inbox"
+            android:exported="true"
+            android:grantUriPermissions="false" />
 
         <service
             android:name=".ScanService"
