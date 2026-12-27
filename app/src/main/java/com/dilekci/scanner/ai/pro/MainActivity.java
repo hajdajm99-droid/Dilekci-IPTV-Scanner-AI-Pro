@@ -597,6 +597,10 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
+        if(request==AI_BACKUP_PICK){
+            if(result==RESULT_OK&&data!=null&&data.getData()!=null)startAiRestore(data.getData());
+            return;
+        }
         if(request==62){
             if(result==RESULT_OK&&data!=null&&data.getData()!=null)importExtraCatalogFile(data.getData());
             return;
@@ -1185,8 +1189,252 @@ public class MainActivity extends Activity {
             .setMessage(keepAddress?"Sunucu adresi korunur, yalnızca AI anahtarı kaldırılır.":"Yalnızca kayıtlı AI adresi ve anahtarı kaldırılır. Kanal ve tarama kayıtları korunur.")
             .setNegativeButton("İptal",null).setPositiveButton("Sil",(d,w)->clearAiConnection(keepAddress)).show();
     }
+    // AI-only encrypted portable backup. Never reads or alters scan/list files.
+    private static final int AI_BACKUP_PICK=66,AI_BACKUP_LIMIT=4096;
+    private static final String AI_BACKUP_PATH=android.os.Environment.DIRECTORY_DOWNLOADS+"/Dilekci_Scanner_AI_Yedekler/";
+    private static final String AI_BACKUP_PREFIX="Dilekci_Scanner_AI_";
+    private static final String AI_BACKUP_SUFFIX=".dsaibackup";
+    private static final byte[] AI_BACKUP_MAGIC="DSAIBAK1".getBytes(StandardCharsets.US_ASCII);
+    private boolean aiBackupBusy=false;
+
+    private static boolean validAiBackupConnection(AiConnection connection){
+        return connection!=null&&connection.base!=null&&connection.base.equals(normalizeAiBase(connection.base))&&validAiKey(connection.key);
+    }
+    // DSAIBAK1 | random 16-byte salt | random 12-byte IV | GCM ciphertext + tag.
+    // Header is authenticated; v1 fixes the KDF cost and the payload schema.
+    private static javax.crypto.spec.SecretKeySpec aiBackupKey(char[] password,byte[] salt) throws Exception {
+        javax.crypto.spec.PBEKeySpec spec=new javax.crypto.spec.PBEKeySpec(password,salt,600000,256);
+        byte[] raw=null;
+        try{
+            raw=javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).getEncoded();
+            return new javax.crypto.spec.SecretKeySpec(raw,"AES");
+        }finally{spec.clearPassword();if(raw!=null)Arrays.fill(raw,(byte)0);}
+    }
+    private static byte[] encryptAiBackup(AiConnection connection,char[] password) throws Exception {
+        if(!validAiBackupConnection(connection)||password==null||password.length<12||password.length>128)throw new IOException("Geçersiz ayar.");
+        byte[] salt=new byte[16],iv=new byte[12],header=new byte[36];
+        java.security.SecureRandom random=new java.security.SecureRandom();random.nextBytes(salt);random.nextBytes(iv);
+        System.arraycopy(AI_BACKUP_MAGIC,0,header,0,8);System.arraycopy(salt,0,header,8,16);System.arraycopy(iv,0,header,24,12);
+        ByteArrayOutputStream payload=new ByteArrayOutputStream();
+        try(DataOutputStream data=new DataOutputStream(payload)){
+            data.writeUTF(connection.base);
+            data.writeUTF(connection.key);
+        }
+        byte[] plain=payload.toByteArray();
+        try{
+            javax.crypto.Cipher cipher=javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE,aiBackupKey(password,salt),new javax.crypto.spec.GCMParameterSpec(128,iv));
+            cipher.updateAAD(header);
+            byte[] encrypted=cipher.doFinal(plain);
+            byte[] file=Arrays.copyOf(header,header.length+encrypted.length);
+            System.arraycopy(encrypted,0,file,header.length,encrypted.length);
+            if(file.length>AI_BACKUP_LIMIT)throw new IOException("Yedek boyutu geçersiz.");
+            return file;
+        }finally{Arrays.fill(plain,(byte)0);}
+    }
+    private static AiConnection decryptAiBackup(byte[] file,char[] password) throws Exception {
+        if(file==null||file.length<56||file.length>AI_BACKUP_LIMIT||password==null||password.length<12||password.length>128||
+                !Arrays.equals(AI_BACKUP_MAGIC,Arrays.copyOf(file,8)))throw new IOException("Yedek biçimi geçersiz.");
+        byte[] header=Arrays.copyOf(file,36),salt=Arrays.copyOfRange(file,8,24),iv=Arrays.copyOfRange(file,24,36);
+        javax.crypto.Cipher cipher=javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(javax.crypto.Cipher.DECRYPT_MODE,aiBackupKey(password,salt),new javax.crypto.spec.GCMParameterSpec(128,iv));
+        cipher.updateAAD(header);
+        byte[] plain=cipher.doFinal(file,36,file.length-36);
+        try(DataInputStream data=new DataInputStream(new ByteArrayInputStream(plain))){
+            AiConnection restored=new AiConnection(data.readUTF(),data.readUTF());
+            if(data.read()!=-1||!validAiBackupConnection(restored))throw new IOException("Yedek içeriği geçersiz.");
+            return restored;
+        }finally{Arrays.fill(plain,(byte)0);}
+    }
+    private boolean aiBackupAvailable(){
+        if(android.os.Build.VERSION.SDK_INT<29){
+            Toast.makeText(this,"AI cihaz yedeği için Android 10 veya sonrası gerekli.",Toast.LENGTH_LONG).show();return false;
+        }
+        if(aiBackupBusy||aiConnectionTestBusy){
+            Toast.makeText(this,"AI işlemi devam ediyor. Lütfen bekleyin.",Toast.LENGTH_SHORT).show();return false;
+        }
+        return true;
+    }
+    private boolean aiBackupUiAlive(){return !isDestroyed()&&!isFinishing();}
+    private Uri aiBackupCollection(){
+        return android.provider.MediaStore.Downloads.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY);
+    }
+    private byte[] readAiBackup(Uri uri) throws IOException{
+        try(InputStream in=getContentResolver().openInputStream(uri)){
+            if(in==null)throw new IOException("Yedek açılamadı.");
+            return bounded(in,AI_BACKUP_LIMIT);
+        }
+    }
+    private void publishAiBackup(AiConnection snapshot,char[] password) throws Exception{
+        byte[] encrypted=encryptAiBackup(snapshot,password);
+        String stamp=new java.text.SimpleDateFormat("yyyyMMdd_HHmmss",Locale.ROOT).format(new Date());
+        String filename=AI_BACKUP_PREFIX+stamp+"_"+UUID.randomUUID().toString().substring(0,8)+AI_BACKUP_SUFFIX;
+        android.content.ContentValues values=new android.content.ContentValues();
+        values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,filename);
+        values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"application/octet-stream");
+        values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,AI_BACKUP_PATH);
+        values.put(android.provider.MediaStore.MediaColumns.IS_PENDING,1);
+        Uri uri=getContentResolver().insert(aiBackupCollection(),values);
+        if(uri==null)throw new IOException("Yedek oluşturulamadı.");
+        boolean published=false;
+        try{
+            try(OutputStream out=getContentResolver().openOutputStream(uri,"w")){
+                if(out==null)throw new IOException("Yedek yazılamadı.");
+                out.write(encrypted);
+            }
+            byte[] check=readAiBackup(uri);
+            if(!java.security.MessageDigest.isEqual(encrypted,check))throw new IOException("Yedek doğrulanamadı.");
+            // Authenticate the actual saved file before making it visible.
+            AiConnection restored=decryptAiBackup(check,password);
+            if(!snapshot.base.equals(restored.base)||!snapshot.key.equals(restored.key))throw new IOException("Yedek eşleşmiyor.");
+            android.content.ContentValues ready=new android.content.ContentValues();
+            ready.put(android.provider.MediaStore.MediaColumns.IS_PENDING,0);
+            if(getContentResolver().update(uri,ready,null,null)!=1)throw new IOException("Yedek tamamlanamadı.");
+            published=true;
+        }finally{
+            // Only this operation's unfinished file is ever removed.
+            if(!published)try{getContentResolver().delete(uri,null,null);}catch(Exception ignored){}
+        }
+    }
+    private interface AiBackupPasswordAction{void run(char[] password);}
+    private EditText aiBackupPasswordField(String hint){
+        EditText field=new EditText(this);field.setSingleLine(true);field.setInputType(129);field.setHint(hint);
+        field.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(128)});
+        field.setSaveEnabled(false);
+        if(android.os.Build.VERSION.SDK_INT>=26)field.setImportantForAutofill(android.view.View.IMPORTANT_FOR_AUTOFILL_NO);
+        return field;
+    }
+    private static char[] aiBackupPasswordChars(EditText field){
+        char[] chars=new char[field.length()];field.getText().getChars(0,chars.length,chars,0);return chars;
+    }
+    private void askAiBackupPassword(boolean create,AiBackupPasswordAction action){
+        LinearLayout fields=new LinearLayout(this);fields.setOrientation(LinearLayout.VERTICAL);
+        int pad=(int)(16*getResources().getDisplayMetrics().density);fields.setPadding(pad,0,pad,0);
+        EditText password=aiBackupPasswordField("Yedek parolası (en az 12 karakter)");fields.addView(password);
+        EditText repeat=create?aiBackupPasswordField("Parolayı tekrar girin"):null;
+        if(repeat!=null)fields.addView(repeat);
+        android.app.AlertDialog dlg=new android.app.AlertDialog.Builder(this).setTitle(create?"AI yedeğini şifrele":"AI yedek parolası")
+            .setMessage(create?"Yalnızca kayıtlı AI adresi ve API anahtarı şifrelenir. Parolanızı saklayın; unutulursa yedek açılamaz.":"Yedek oluştururken kullandığınız parolayı girin.")
+            .setView(fields).setNegativeButton("İptal",null).setPositiveButton(create?"Yedekle":"Doğrula",null).create();
+        dlg.setOnDismissListener(d->{password.getText().clear();if(repeat!=null)repeat.getText().clear();});
+        dlg.show();
+        if(dlg.getWindow()!=null)dlg.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+        dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            char[] chars=aiBackupPasswordChars(password);
+            if(chars.length<12){Arrays.fill(chars,'\0');password.setError("En az 12 karakter.");return;}
+            if(repeat!=null){
+                char[] again=aiBackupPasswordChars(repeat);
+                boolean same=Arrays.equals(chars,again);Arrays.fill(again,'\0');
+                if(!same){Arrays.fill(chars,'\0');repeat.setError("Parolalar eşleşmiyor.");return;}
+            }
+            dlg.dismiss();action.run(chars);
+        });
+    }
+    private void showAiBackupMenu(){
+        if(!aiBackupAvailable())return;
+        new android.app.AlertDialog.Builder(this).setTitle("AI YEDEKLEME VE GERİ YÜKLEME")
+            .setMessage("Yalnızca kaydedilmiş AI adresi, port ve API anahtarı.\n\nYedek konumu: İndirilenler / Dilekci_Scanner_AI_Yedekler\nDrive gerekmez. Kanal listeleri ve tarama kayıtları değişmez. Yeni kurulumda yedek dosyasını seçmeniz gerekebilir.")
+            .setPositiveButton("AI yedekle",(d,w)->startAiBackup())
+            .setNeutralButton("Geri yükle",(d,w)->showAiBackupFiles())
+            .setNegativeButton("Kapat",null).show();
+    }
+    private void startAiBackup(){
+        if(!aiBackupAvailable())return;
+        AiConnection snapshot=aiConnection;
+        if(!validAiBackupConnection(snapshot)){
+            Toast.makeText(this,"Önce AI adresini ve API anahtarını kaydedin.",Toast.LENGTH_LONG).show();return;
+        }
+        askAiBackupPassword(true,password->{
+            if(!aiBackupAvailable()||snapshot!=aiConnection){Arrays.fill(password,'\0');return;}
+            aiBackupBusy=true;result.setText("AI ayarları şifreleniyor...");
+            new Thread(()->{
+                boolean ok=false;
+                try{publishAiBackup(snapshot,password);ok=true;}catch(Exception ignored){}
+                finally{Arrays.fill(password,'\0');}
+                final boolean success=ok;
+                runOnUiThread(()->{
+                    aiBackupBusy=false;if(!aiBackupUiAlive())return;
+                    String message=success?"AI yedeği doğrulandı ve cihazda kaydedildi.":"AI yedeği oluşturulamadı. Önceki yedekler korunur.";
+                    result.setText(message);Toast.makeText(this,message,Toast.LENGTH_LONG).show();
+                });
+            },"ai-backup-write").start();
+        });
+    }
+    private void showAiBackupFiles(){
+        if(!aiBackupAvailable())return;
+        aiBackupBusy=true;
+        new Thread(()->{
+            ArrayList<Uri> uris=new ArrayList<>();ArrayList<String> names=new ArrayList<>();
+            try{
+                Uri collection=aiBackupCollection();
+                String id=android.provider.MediaStore.MediaColumns._ID,name=android.provider.MediaStore.MediaColumns.DISPLAY_NAME;
+                String selection=android.provider.MediaStore.MediaColumns.RELATIVE_PATH+"=? AND "+
+                    android.provider.MediaStore.MediaColumns.IS_PENDING+"=0 AND "+name+" LIKE ?";
+                try(android.database.Cursor cursor=getContentResolver().query(collection,new String[]{id,name},
+                        selection,new String[]{AI_BACKUP_PATH,AI_BACKUP_PREFIX+"%"+AI_BACKUP_SUFFIX},
+                        android.provider.MediaStore.MediaColumns.DATE_ADDED+" DESC, "+id+" DESC")){
+                    while(cursor!=null&&cursor.moveToNext()&&names.size()<30){
+                        String filename=cursor.getString(1);
+                        if(filename==null||!filename.startsWith(AI_BACKUP_PREFIX)||!filename.endsWith(AI_BACKUP_SUFFIX))continue;
+                        uris.add(android.content.ContentUris.withAppendedId(collection,cursor.getLong(0)));
+                        names.add(filename);
+                    }
+                }
+            }catch(Exception ignored){}
+            runOnUiThread(()->{
+                aiBackupBusy=false;if(!aiBackupUiAlive())return;
+                int count=names.size();names.add("Başka AI yedeği seç...");
+                new android.app.AlertDialog.Builder(this).setTitle("AI yedeğini seç")
+                    .setItems(names.toArray(new String[0]),(d,w)->{
+                        if(w==count)pickAiBackupFile();else if(w>=0&&w<count)startAiRestore(uris.get(w));
+                    }).setNegativeButton("İptal",null).show();
+            });
+        },"ai-backup-list").start();
+    }
+    private void pickAiBackupFile(){
+        if(!aiBackupAvailable())return;
+        for(String action:new String[]{Intent.ACTION_OPEN_DOCUMENT,Intent.ACTION_GET_CONTENT}){
+            try{
+                Intent intent=new Intent(action).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivityForResult(intent,AI_BACKUP_PICK);return;
+            }catch(android.content.ActivityNotFoundException ignored){}catch(SecurityException ignored){}
+        }
+        Toast.makeText(this,"Dosya seçici bulunamadı. Bu kurulumda oluşturulan cihaz yedekleri listeden açılabilir.",Toast.LENGTH_LONG).show();
+    }
+    private void startAiRestore(Uri uri){
+        if(!aiBackupAvailable())return;
+        askAiBackupPassword(false,password->{
+            if(!aiBackupAvailable()){Arrays.fill(password,'\0');return;}
+            aiBackupBusy=true;result.setText("AI yedeği doğrulanıyor...");
+            new Thread(()->{
+                AiConnection decoded=null;
+                try{decoded=decryptAiBackup(readAiBackup(uri),password);}catch(Exception ignored){}
+                finally{Arrays.fill(password,'\0');}
+                final AiConnection restored=decoded;
+                runOnUiThread(()->{
+                    aiBackupBusy=false;if(!aiBackupUiAlive())return;
+                    if(restored==null){
+                        result.setText("AI yedeği açılamadı. Parola veya dosya geçersiz. Ayarlar korunur.");return;
+                    }
+                    new android.app.AlertDialog.Builder(this).setTitle("AI ayarlarını geri yükle?")
+                        .setMessage("Yedek doğrulandı. Mevcut AI bağlantı ayarları yedekteki ayarlarla değiştirilecek. Kanal ve tarama kayıtları korunur.")
+                        .setNegativeButton("İptal",(d,w)->result.setText("AI geri yükleme iptal edildi."))
+                        .setPositiveButton("Geri yükle",(d,w)->{
+                            if(!aiBackupAvailable())return;
+                            if(saveAiSettings(restored)){
+                                aiConnection=restored;
+                                result.setText("AI ayarları güvenli şekilde geri yüklendi. Bağlantıyı AI AYARLARI bölümünde test edebilirsiniz.");
+                                Toast.makeText(this,"AI geri yükleme başarılı.",Toast.LENGTH_LONG).show();
+                            }else result.setText("AI ayarları geri yüklenemedi.");
+                        }).show();
+                });
+            },"ai-backup-restore").start();
+        });
+    }
+
     private void showAiSettings(){
-        if(aiConnectionTestBusy){Toast.makeText(this,"AI bağlantı testi devam ediyor.",Toast.LENGTH_SHORT).show();return;}
+        if(aiConnectionTestBusy||aiBackupBusy){Toast.makeText(this,"AI işlemi devam ediyor.",Toast.LENGTH_SHORT).show();return;}
         final AiConnection before=aiConnection;
         LinearLayout fields=new LinearLayout(this);fields.setOrientation(LinearLayout.VERTICAL);
         EditText server=new EditText(this);server.setSingleLine(true);server.setHint("http://192.168.x.x:8080");server.setText(before.base);fields.addView(server);
@@ -1195,6 +1443,7 @@ public class MainActivity extends Activity {
         if(android.os.Build.VERSION.SDK_INT>=26)key.setImportantForAutofill(android.view.View.IMPORTANT_FOR_AUTOFILL_NO);
         fields.addView(key);
         Button reset=new Button(this);reset.setText("IP VE ANAHTARI SİL");fields.addView(reset);
+        Button aiBackup=new Button(this);aiBackup.setText("AI YEDEKLE / GERİ YÜKLE");fields.addView(aiBackup);
         android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this).setTitle("AI AYARLARI")
             .setMessage("IP ve port düzenlenebilir. Aynı adres için anahtarı boş bırakırsanız mevcut anahtar korunur. Yeni adreste anahtarı bir kez yeniden girin. HTTP yalnızca kendi güvenilir yerel ağınızda kullanılmalıdır; şifreli değildir.")
             .setView(fields).setNegativeButton("İptal",null)
@@ -1204,6 +1453,7 @@ public class MainActivity extends Activity {
         dialog.show();
         if(dialog.getWindow()!=null)dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
         reset.setOnClickListener(v->{dialog.dismiss();confirmClearAiConnection(false);});
+        aiBackup.setOnClickListener(v->{dialog.dismiss();showAiBackupMenu();});
         dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
             String base=normalizeAiBase(server.getText().toString());
             String entered=key.getText().toString().trim();
