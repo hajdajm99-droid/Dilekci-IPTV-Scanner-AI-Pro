@@ -608,6 +608,10 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
+        if(request==67){
+            if(result==RESULT_OK&&data!=null&&data.getData()!=null)readPublisherDirectory(data.getData());
+            return;
+        }
         if(request==AI_BACKUP_PICK){
             if(result==RESULT_OK&&data!=null&&data.getData()!=null)startAiRestore(data.getData());
             return;
@@ -2465,14 +2469,86 @@ public class MainActivity extends Activity {
     private android.content.SharedPreferences worldCatalogInventoryPrefs(){
         return getSharedPreferences("worldtv_inventory_report_v1",MODE_PRIVATE);
     }
+    // Research-only publisher directory; never promotes an entry to a media source.
+    private boolean readingPublisherDirectory=false;
+    private android.content.SharedPreferences publisherDirectoryPrefs(){
+        return getSharedPreferences("publisher_directory_reference_v1",MODE_PRIVATE);
+    }
+    private void showPublisherDirectory(){
+        if(isFinishing()||isDestroyed())return;
+        String saved=publisherDirectoryPrefs().getString("report","");
+        new android.app.AlertDialog.Builder(this).setTitle("Ortak yayıncı kaynak dizini")
+            .setMessage(saved==null||saved.isEmpty()?"Henüz kaynak dizini yüklenmedi. Dilekci_Ortak_Yayin_Kaynaklari.json dosyasını seçin. Bu rehber yayıncı bilgilerini gösterir; M3U listesi değildir ve tarama başlatmaz.":saved)
+            .setNeutralButton("JSON dosyası seç",(d,w)->{
+                if(readingPublisherDirectory)return;
+                try{
+                    Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    pick.addCategory(Intent.CATEGORY_OPENABLE);pick.setType("*/*");
+                    startActivityForResult(pick,67);
+                }catch(Exception e){Toast.makeText(this,"Dosya seçici açılamadı.",Toast.LENGTH_SHORT).show();}
+            }).setPositiveButton("Kapat",null).show();
+    }
+    private static String publisherDirectoryField(JSONObject entry,String key,int max) throws Exception{
+        Object value=entry.opt(key);
+        if(!(value instanceof String))throw new IOException("Eksik alan");
+        String s=((String)value).trim();
+        if(s.isEmpty()||s.length()>max)throw new IOException("Alan sınırı");
+        for(int i=0;i<s.length();i++)if(Character.isISOControl(s.charAt(i)))throw new IOException("Geçersiz alan");
+        return s;
+    }
+    private static void appendPublisherDirectoryGroup(StringBuilder report,JSONArray items,String kind,String title) throws Exception{
+        report.append("\n").append(title).append("\n");
+        for(int i=0;i<items.length();i++){
+            JSONObject item=items.getJSONObject(i);
+            if(!kind.equals(item.getString("type"))||!item.has("stream_url")||!item.isNull("stream_url")||!Boolean.FALSE.equals(item.opt("m3u_importable")))throw new IOException("Dizin türü");
+            String name=publisherDirectoryField(item,"name",100);
+            String region=publisherDirectoryField(item,"region",100);
+            String website=publisherDirectoryField(item,"website",512);
+            java.net.URI url=new java.net.URI(website);
+            if(!"https".equalsIgnoreCase(url.getScheme())||url.getHost()==null||url.getHost().isEmpty()||url.getUserInfo()!=null)throw new IOException("Web adresi");
+            report.append("• ").append(name).append(" — ").append(region).append("\n").append(website).append("\n");
+        }
+    }
+    private static String summarizePublisherDirectory(String raw) throws Exception{
+        JSONObject root=new JSONObject(raw.replaceFirst("^\\uFEFF",""));
+        if(root.getInt("version")!=1||root.getInt("verified_direct_m3u_count")!=0)throw new IOException("Dizin sürümü");
+        JSONArray directories=root.getJSONArray("directories"),pages=root.getJSONArray("publisher_live_pages");
+        int count=directories.length()+pages.length();
+        if(count<1||count>200)throw new IOException("Dizin boyutu");
+        StringBuilder report=new StringBuilder("Kurum dizinleri: ").append(directories.length())
+            .append("\nYayıncı sayfaları: ").append(pages.length()).append("\nM3U'ya eklenen kanal: 0\n");
+        appendPublisherDirectoryGroup(report,directories,"publisher_directory","KURUM DİZİNLERİ");
+        appendPublisherDirectoryGroup(report,pages,"publisher_live_page","YAYINCI SAYFALARI");
+        return report.append("\nYalnızca başvuru bilgileri. Sayfalar açılmaz; kanal listesine, AI aramasına ve taramaya aktarılmaz.").toString();
+    }
+    private void readPublisherDirectory(Uri uri){
+        if(readingPublisherDirectory)return;
+        readingPublisherDirectory=true;
+        new Thread(()->{
+            boolean ok=false;
+            try(InputStream in=getContentResolver().openInputStream(uri)){
+                if(in==null)throw new IOException("Dosya okunamadı");
+                String summary=summarizePublisherDirectory(new String(bounded(in,128*1024),StandardCharsets.UTF_8));
+                ok=publisherDirectoryPrefs().edit().putString("report",summary).commit();
+            }catch(Exception ignored){}
+            final boolean saved=ok;
+            runOnUiThread(()->{
+                readingPublisherDirectory=false;
+                if(isFinishing()||isDestroyed())return;
+                Toast.makeText(this,saved?"Kaynak dizini kaydedildi":"Geçersiz veya okunamayan kaynak dizini. Kanal kayıtları değişmedi.",Toast.LENGTH_SHORT).show();
+                showPublisherDirectory();
+            });
+        }).start();
+    }
     private void showCatalogFileMenu(){
-        String[] options={"İzinli JSON kaynak kataloğu yükle","World TV envanterini karşılaştır","Son kayıtlı karşılaştırma","Scanner envanterini dışa aktar","Ek inceleme envanterini oku","Son ek envanter raporu","Ortak özet dosyası oluştur","Ortak özet bağlantısını kaldır"};
+        String[] options={"İzinli JSON kaynak kataloğu yükle","World TV envanterini karşılaştır","Son kayıtlı karşılaştırma","Scanner envanterini dışa aktar","Ek inceleme envanterini oku","Son ek envanter raporu","Ortak özet dosyası oluştur","Ortak özet bağlantısını kaldır","Ortak yayıncı kaynak dizini (JSON)"};
         new android.app.AlertDialog.Builder(this).setTitle("Katalog dosyası")
             .setItems(options,(d,i)->{
                 if(i==3){showScannerInventoryExport();return;}
                 if(i==5){showSavedReviewInventory();return;}
                 if(i==6){createSharedReviewDocument();return;}
                 if(i==7){disconnectSharedReviewDocument();return;}
+                if(i==8){showPublisherDirectory();return;}
                 if(i==2){
                     String saved=worldCatalogInventoryPrefs().getString("report","");
                     new android.app.AlertDialog.Builder(this).setTitle("Kayıtlı karşılaştırma")
