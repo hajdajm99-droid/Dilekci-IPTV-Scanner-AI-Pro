@@ -40,7 +40,21 @@ public class PlayerService extends Service {
     private static final long STARTUP_RETRY_LIMIT_MS = 30000L;
     private long startupStartedAt;
     private int startupRetries;
-    private static final int PIXEL_COUNT = 24 * 16;
+    // Bounded startup wait: an adaptive playlist may start below HD.
+    private static final long LOW_QUALITY_GRACE_MS = 12000L;
+    private static final long HD_STARTUP_LIMIT_MS = 25000L;
+    private long firstLowAt;
+    private boolean hdWaitReported;
+
+    // Avoid temporal aliasing: fixed 2-second steps can repeatedly sample
+    // the same phase of a moving clock or other periodic test pattern.
+    private static final int[] SAMPLE_DELAYS_MS = {
+        1700, 2300, 1900, 2500, 1600, 2200, 1850, 2050
+    };
+    private int sampleIndex;
+    private static final int SAMPLE_WIDTH = 48;
+    private static final int SAMPLE_HEIGHT = 32;
+    private static final int PIXEL_COUNT = SAMPLE_WIDTH * SAMPLE_HEIGHT;
     private String errorDetail = "";
     private final Object timerTag = new Object();
 
@@ -206,6 +220,9 @@ public class PlayerService extends Service {
         stableSince = lastVisualChange = 0L;
         startupStartedAt = SystemClock.elapsedRealtime();
         startupRetries = 0;
+        firstLowAt = 0L;
+        hdWaitReported = false;
+        sampleIndex = 0;
         startPosition = lastPosition = frameCount = 0;
         lastPixels = null;
         surfaceVersion++;
@@ -282,6 +299,8 @@ public class PlayerService extends Service {
     }
 
     private void sample(int g) {
+        int delay = SAMPLE_DELAYS_MS[sampleIndex];
+        sampleIndex = (sampleIndex + 1) % SAMPLE_DELAYS_MS.length;
         handler.postAtTime(() -> {
             if (!active || g != generation || player == null) return;
             try {
@@ -293,7 +312,25 @@ public class PlayerService extends Service {
                     return;
                 }
                 if (height > 0 && height < 720) {
-                    finish(g, "low", width, height);
+                    long now = SystemClock.elapsedRealtime();
+                    if (!windowStarted) {
+                        if (firstLowAt == 0L) firstLowAt = now;
+                        // Do not change the URL, authorization, or quality threshold.
+                        // Let MediaPlayer's existing adaptation settle within the original deadline.
+                        if (now - firstLowAt < LOW_QUALITY_GRACE_MS
+                                && now - startupStartedAt < HD_STARTUP_LIMIT_MS) {
+                            if (!hdWaitReported) {
+                                hdWaitReported = true;
+                                reportPhase("HD kalite bekleniyor (başlangıç " + width + "x" + height + ")");
+                            }
+                            sample(g);
+                            return;
+                        }
+                    }
+                    finishWithDetail(g, "low", width, height,
+                        windowStarted
+                            ? "Kalite: 60 sn sıkı test sırasında 720p altına düştü"
+                            : "Kalite: başlangıç beklemesinden sonra 720p altı (" + width + "x" + height + ")");
                     return;
                 }
                 if (height < 720 || width <= 0) {
@@ -311,7 +348,7 @@ public class PlayerService extends Service {
                     finish(g, "stalled", width, height);
                     return;
                 }
-                final Bitmap frame = Bitmap.createBitmap(24, 16, Bitmap.Config.ARGB_8888);
+                final Bitmap frame = Bitmap.createBitmap(SAMPLE_WIDTH, SAMPLE_HEIGHT, Bitmap.Config.ARGB_8888);
                 final int version = surfaceVersion;
                 try {
                     PixelCopy.request(preview, frame, result -> {
@@ -325,7 +362,7 @@ public class PlayerService extends Service {
                                 return;
                             }
                             int[] pixels = new int[PIXEL_COUNT];
-                            frame.getPixels(pixels, 0, 24, 0, 0, 24, 16);
+                            frame.getPixels(pixels, 0, SAMPLE_WIDTH, 0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
                             int bright = 0, changed = 0;
                             for (int i = 0; i < pixels.length; i++) {
                                 int c = pixels[i];
@@ -345,7 +382,7 @@ public class PlayerService extends Service {
                             }
                             long now = SystemClock.elapsedRealtime();
                             if (!windowStarted) {
-                                reportPhase("60 sn kesintisiz görüntü testi");
+                                reportPhase("60 sn kesintisiz görüntü testi (" + width + "x" + height + ")");
                                 windowStarted = true;
                                 stableSince = lastVisualChange = now;
                                 startPosition = pos;
@@ -383,14 +420,14 @@ public class PlayerService extends Service {
                 errorDetail = (e instanceof IllegalStateException ? "SYSTEM: " : "") + e.getClass().getSimpleName();
                 finish(g, "error", 0, 0);
             }
-        }, timerTag, SystemClock.uptimeMillis() + 2000);
+        }, timerTag, SystemClock.uptimeMillis() + delay);
     }
 
     // Only retry temporary initial capture failures, never during the strict window.
     private boolean retryStartup(int g, String reason) {
         if (!active || g != generation || windowStarted
                 || startupRetries >= MAX_STARTUP_RETRIES
-                || SystemClock.elapsedRealtime() - startupStartedAt + 2000L > STARTUP_RETRY_LIMIT_MS) {
+                || SystemClock.elapsedRealtime() - startupStartedAt + 2500L > STARTUP_RETRY_LIMIT_MS) {
             return false;
         }
         startupRetries++;
