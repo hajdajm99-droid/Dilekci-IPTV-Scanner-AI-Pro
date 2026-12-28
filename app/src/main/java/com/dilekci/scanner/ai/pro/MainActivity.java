@@ -121,6 +121,8 @@ public class MainActivity extends Activity {
         sources.put("https://oe24.mdn.ors.at/live/eds/oe24tv_hd/hls_nodrm/oe24tv_hd-nodrm.m3u8", new String[]{"oe24 TV","AT","haber"});
         sources.put("https://ms01.w24.at/W24/smil:liveevent.smil/playlist.m3u8", new String[]{"W24","AT","yerel"});
         sources.put("https://streaming14.huberwebmedia.at/LiveApp/streams/livestream.m3u8", new String[]{"Tirol TV","AT","yerel"});
+        // Publisher documents direct IPTV playback: https://tv.vectorstudios.uk/about.html
+        sources.put("https://stream.vectorstudios.uk/stream/channels/ed2cdf9d-a6e6-4750-bf47-14151e113333.m3u8?mode=hls", new String[]{"VectorText","GB","haber"});
         return sources;
     }
 
@@ -3094,10 +3096,31 @@ public class MainActivity extends Activity {
         java.util.regex.Matcher m=java.util.regex.Pattern.compile("(?:^|\\s)"+key+"=\"([^\"]*)\"").matcher(line);
         return m.find()?m.group(1).trim():"";
     }
-    private LinkedHashMap<String,String> discoverStreams(String country) throws Exception {
-        JSONArray channels=catalog("channels"), streams=catalog("streams"); Map<String,JSONObject> eligible=new LinkedHashMap<>();
-        for(int i=0;i<channels.length();i++){JSONObject ch=channels.optJSONObject(i);if(ch==null||ch.optBoolean("is_nsfw",true)||!ch.isNull("closed"))continue;if(!"*".equals(country)&&!country.equals(ch.optString("country")))continue;eligible.put(ch.optString("id"),ch);}
+    private LinkedHashMap<String,String> reviewedDirectCandidates(String country){
         LinkedHashMap<String,String> found=new LinkedHashMap<>();
+        Map<String,String[]> registered=worldTvApprovedSources();
+        ArrayList<String> urls=new ArrayList<>(registered.keySet());
+        Collections.sort(urls);
+        for(String url:urls){
+            String[] entry=registered.get(url);
+            if(!"*".equals(country)&&!country.equals(entry[1]))continue;
+            String name="*".equals(country)?new Locale("",entry[1]).getDisplayCountry(new Locale("tr","TR"))+" | "+entry[0]:entry[0];
+            found.put(url,name);
+        }
+        return found;
+    }
+    private LinkedHashMap<String,String> discoverStreams(String country) throws Exception {
+        LinkedHashMap<String,String> found=reviewedDirectCandidates(country);
+        int reviewedCount=found.size();
+        JSONArray channels,streams;
+        try{channels=catalog("channels");streams=catalog("streams");}
+        catch(Exception catalogError){
+            if(found.isEmpty())throw catalogError;
+            extraCatalogReport=" | Ana katalog erişilemedi | Kayıtlı doğrudan aday: "+reviewedCount+" (henüz test edilmedi)";
+            return found;
+        }
+        Map<String,JSONObject> eligible=new LinkedHashMap<>();
+        for(int i=0;i<channels.length();i++){JSONObject ch=channels.optJSONObject(i);if(ch==null||ch.optBoolean("is_nsfw",true)||!ch.isNull("closed"))continue;if(!"*".equals(country)&&!country.equals(ch.optString("country")))continue;eligible.put(ch.optString("id"),ch);}
         for(int i=0;i<streams.length();i++){JSONObject st=streams.optJSONObject(i);if(st==null)continue;JSONObject ch=eligible.get(st.optString("channel"));if(ch==null)continue;String link=st.optString("url");try{URL u=new URL(link), site=new URL(ch.optString("website"));String host=site.getHost().toLowerCase(Locale.ROOT).replaceFirst("^www[.]", "");String h=u.getHost().toLowerCase(Locale.ROOT);if(!"https".equals(u.getProtocol())||u.getUserInfo()!=null||host.isEmpty()||!(h.equals(host)||h.endsWith("."+host)))continue;found.putIfAbsent(link,"*".equals(country)?new Locale("",ch.optString("country")).getDisplayCountry(new Locale("tr","TR"))+" | "+ch.optString("name"):ch.optString("name"));}catch(Exception ignored){}}
         // Rotate through broadcaster websites listed in the catalog, in bounded batches.
         ArrayList<JSONObject> sites=new ArrayList<>(eligible.values());
@@ -3164,6 +3187,7 @@ public class MainActivity extends Activity {
         discoverExtraCatalogs(country,found);
         discoverPublicPlaylists(country,found);
         extraCatalogReport+=discoverPublisherMetadata(country);
+        extraCatalogReport+=" | Kayıtlı doğrudan aday: "+reviewedCount+" (henüz test edilmedi)";
         extraCatalogReport+="\nAna katalog site adayı: "+size+" | Denenen: "+attempts+" | Farklı ülke: "+visitedCountries.size()+" | Yeni denenen: "+fresh+" | Önceden denenen: "+(attempts-fresh)+" | HTML başarılı: "+ok+" | Diğer: "+failed+" | Başlangıç: "+start+" | Sonraki: "+next+" | Bitiş: "+reason+(stored?"":" | Geçmiş kaydedilemedi");
         return found;
     }
