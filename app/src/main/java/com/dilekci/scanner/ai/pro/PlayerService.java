@@ -34,7 +34,8 @@ public class PlayerService extends Service {
     private boolean frameRendered, buffering, windowStarted;
     private long stableSince, lastVisualChange;
     private int startPosition, lastPosition, frameCount, surfaceVersion;
-    private int[] lastPixels;
+    private int[] lastPixels, motionAnchorPixels;
+    private int motionEvents, regionalMotionEvents, peakChangedPixels, peakActiveRegions;
     private static final long STABLE_MS = 60000L;
     private static final int MAX_STARTUP_RETRIES = 3;
     private static final long STARTUP_RETRY_LIMIT_MS = 30000L;
@@ -49,12 +50,50 @@ public class PlayerService extends Service {
     // Avoid temporal aliasing: fixed 2-second steps can repeatedly sample
     // the same phase of a moving clock or other periodic test pattern.
     private static final int[] SAMPLE_DELAYS_MS = {
-        1700, 2300, 1900, 2500, 1600, 2200, 1850, 2050
+        1200, 1750, 1450, 2100, 1350, 1900, 1150, 1600
     };
     private int sampleIndex;
     private static final int SAMPLE_WIDTH = 48;
     private static final int SAMPLE_HEIGHT = 32;
     private static final int PIXEL_COUNT = SAMPLE_WIDTH * SAMPLE_HEIGHT;
+    // 8 x 8 pixel tiles; combine spatially distributed strong changes
+    // so the regional fallback requires more than one active tile.
+    private static final int TILE_SIZE = 8;
+    private static final int TILE_COLS = SAMPLE_WIDTH / TILE_SIZE;
+    private static final int TILE_ROWS = SAMPLE_HEIGHT / TILE_SIZE;
+    private static final int TILE_COUNT = TILE_COLS * TILE_ROWS;
+    private static final int MIN_STRONG_CHANGED = 24;
+    private static final int MIN_STRONG_PER_TILE = 8;
+    private static final int MIN_ACTIVE_TILES = 2;
+
+    private static final class MotionEvidence {
+        int changed, strongChanged, regions;
+        boolean global() { return changed >= PIXEL_COUNT / 25; }
+        boolean regional() {
+            return strongChanged >= MIN_STRONG_CHANGED && regions >= MIN_ACTIVE_TILES;
+        }
+        boolean moving() { return global() || regional(); }
+    }
+
+    private static MotionEvidence measureMotion(int[] current, int[] before) {
+        MotionEvidence evidence = new MotionEvidence();
+        if (before == null) return evidence;
+        int[] tiles = new int[TILE_COUNT];
+        for (int i = 0; i < PIXEL_COUNT; i++) {
+            int c = current[i], old = before[i];
+            int delta = Math.abs(((c >> 16) & 255) - ((old >> 16) & 255))
+                    + Math.abs(((c >> 8) & 255) - ((old >> 8) & 255))
+                    + Math.abs((c & 255) - (old & 255));
+            if (delta > 30) evidence.changed++;
+            if (delta > 60) {
+                evidence.strongChanged++;
+                int x = i % SAMPLE_WIDTH, y = i / SAMPLE_WIDTH;
+                tiles[(y / TILE_SIZE) * TILE_COLS + x / TILE_SIZE]++;
+            }
+        }
+        for (int hits : tiles) if (hits >= MIN_STRONG_PER_TILE) evidence.regions++;
+        return evidence;
+    }
     private String errorDetail = "";
     private final Object timerTag = new Object();
 
@@ -224,7 +263,8 @@ public class PlayerService extends Service {
         hdWaitReported = false;
         sampleIndex = 0;
         startPosition = lastPosition = frameCount = 0;
-        lastPixels = null;
+        lastPixels = motionAnchorPixels = null;
+        motionEvents = regionalMotionEvents = peakChangedPixels = peakActiveRegions = 0;
         surfaceVersion++;
         arm(105000);
         playDeadline = deadline;
@@ -300,6 +340,11 @@ public class PlayerService extends Service {
 
     private void sample(int g) {
         int delay = SAMPLE_DELAYS_MS[sampleIndex];
+        if (windowStarted && SystemClock.elapsedRealtime() - lastVisualChange >= 2500L) {
+            // Brief denser sampling when movement is uncertain; do not extend
+            // the six-second rejection deadline or the total test deadline.
+            delay = 500 + (sampleIndex % 4) * 200;
+        }
         sampleIndex = (sampleIndex + 1) % SAMPLE_DELAYS_MS.length;
         handler.postAtTime(() -> {
             if (!active || g != generation || player == null) return;
@@ -363,17 +408,10 @@ public class PlayerService extends Service {
                             }
                             int[] pixels = new int[PIXEL_COUNT];
                             frame.getPixels(pixels, 0, SAMPLE_WIDTH, 0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
-                            int bright = 0, changed = 0;
-                            for (int i = 0; i < pixels.length; i++) {
-                                int c = pixels[i];
+                            int bright = 0;
+                            for (int c : pixels) {
                                 int r = (c >> 16) & 255, gr = (c >> 8) & 255, bl = c & 255;
                                 if (Math.max(r, Math.max(gr, bl)) > 24) bright++;
-                                if (lastPixels != null) {
-                                    int old = lastPixels[i];
-                                    if (Math.abs(r - ((old >> 16) & 255))
-                                            + Math.abs(gr - ((old >> 8) & 255))
-                                            + Math.abs(bl - (old & 255)) > 30) changed++;
-                                }
                             }
                             if (bright < PIXEL_COUNT / 20) {
                                 if (retryStartup(g, "ilk görüntü karanlık")) return;
@@ -386,11 +424,30 @@ public class PlayerService extends Service {
                                 windowStarted = true;
                                 stableSince = lastVisualChange = now;
                                 startPosition = pos;
-                            } else if (changed >= PIXEL_COUNT / 25) {
-                                lastVisualChange = now;
+                                motionAnchorPixels = pixels;
+                            } else {
+                                // Compare both consecutive images and the last meaningful image.
+                                // Slow movement can build up without hiding a truly frozen frame.
+                                MotionEvidence recent = measureMotion(pixels, lastPixels);
+                                MotionEvidence anchor = measureMotion(pixels, motionAnchorPixels);
+                                peakChangedPixels = Math.max(peakChangedPixels,
+                                    Math.max(recent.changed, anchor.changed));
+                                peakActiveRegions = Math.max(peakActiveRegions,
+                                    Math.max(recent.regions, anchor.regions));
+                                if (recent.moving() || anchor.moving()) {
+                                    motionEvents++;
+                                    if (!recent.global() && !anchor.global()) regionalMotionEvents++;
+                                    lastVisualChange = now;
+                                    motionAnchorPixels = pixels;
+                                }
                             }
                             if (now - lastVisualChange >= 6000L) {
-                                finishWithDetail(g, "unverified", width, height, "Doğrulama: 6 sn yeterli görüntü değişimi yok");
+                                finishWithDetail(g, "unverified", width, height,
+                                    "Doğrulama: 6 sn yeterli görüntü değişimi yok"
+                                    + " | En yüksek piksel farkı: " + peakChangedPixels + "/" + PIXEL_COUNT
+                                    + " | En yüksek aktif bölge: " + peakActiveRegions + "/" + TILE_COUNT
+                                    + " | Hareket örneği: " + motionEvents
+                                    + " (bölgesel: " + regionalMotionEvents + ")");
                                 return;
                             }
                             frameCount++;
@@ -499,7 +556,7 @@ public class PlayerService extends Service {
         active = false;
         generation++;
         handler.removeCallbacksAndMessages(timerTag);
-        lastPixels = null;
+        lastPixels = motionAnchorPixels = null;
 
         MediaPlayer old = player;
         player = null;
