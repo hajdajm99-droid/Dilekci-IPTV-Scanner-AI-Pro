@@ -541,7 +541,18 @@ public class MainActivity extends Activity {
         LinearLayout root=new LinearLayout(this); root.setOrientation(LinearLayout.HORIZONTAL); root.setBackgroundColor(Color.rgb(15,23,42));
         root.addView(layout,new LinearLayout.LayoutParams(0,-1, 4));
         LinearLayout right=new LinearLayout(this); right.setOrientation(LinearLayout.VERTICAL); right.setPadding(12,20,12,12);
-        addText(right,"CANLI TV ÖNİZLEME",20); preview=new android.view.SurfaceView(this); preview.getHolder().addCallback(new android.view.SurfaceHolder.Callback(){ public void surfaceCreated(android.view.SurfaceHolder h){if(visible)ScanService.setPreview(h.getSurface());} public void surfaceChanged(android.view.SurfaceHolder h,int f,int w,int z){if(visible)ScanService.setPreview(h.getSurface());} public void surfaceDestroyed(android.view.SurfaceHolder h){ScanService.setPreview(null);} }); right.addView(preview,new LinearLayout.LayoutParams(-1,0,1)); status=addText(right,"Tarama bekleniyor",18);
+        addText(right,"CANLI TV ÖNİZLEME",20); preview=new android.view.SurfaceView(this); preview.getHolder().addCallback(new android.view.SurfaceHolder.Callback(){ public void surfaceCreated(android.view.SurfaceHolder h){if(visible)ScanService.setPreview(h.getSurface());} public void surfaceChanged(android.view.SurfaceHolder h,int f,int w,int z){if(visible)ScanService.setPreview(h.getSurface());} public void surfaceDestroyed(android.view.SurfaceHolder h){ScanService.setPreview(null);} }); right.addView(preview,new LinearLayout.LayoutParams(-1,0,3));
+        // Reserve a scrolling status area: phase/counter text must not resize the video surface.
+        // Keep genuine SurfaceHolder changes and the PlayerService strict verification unchanged.
+        ScrollView scanStatusPanel=new ScrollView(this);
+        scanStatusPanel.setFillViewport(true);
+        scanStatusPanel.setFocusable(true);
+        status=new TextView(this);
+        status.setText("Tarama bekleniyor");
+        status.setTextSize(18);
+        status.setTextColor(Color.WHITE);
+        scanStatusPanel.addView(status,new ScrollView.LayoutParams(-1,-2));
+        right.addView(scanStatusPanel,new LinearLayout.LayoutParams(-1,0,1));
         root.addView(right,new LinearLayout.LayoutParams(0,-1,6)); setContentView(root); loadFolders();
         // Keep the latest transferred folder ready for manual selection after a cold start.
         if(storageOK&&selected.isEmpty())for(String id:saved.keySet())
