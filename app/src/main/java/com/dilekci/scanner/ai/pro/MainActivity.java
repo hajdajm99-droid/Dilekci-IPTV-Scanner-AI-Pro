@@ -1946,16 +1946,45 @@ public class MainActivity extends Activity {
         String clean=value.replaceAll("[\\p{Cntrl}\\p{Zl}\\p{Zp}]"," ").trim();
         return clean.length()>max?clean.substring(0,max):clean;
     }
+    // Display existing measurements and documented error classes; never change the test result.
+    private static String reportMeasuredResolution(String result,int width,int height){
+        String measured="Ölçülen çözünürlük: "+(width>0?String.valueOf(width):"?")+" × "+(height>0?String.valueOf(height):"?")+" piksel.";
+        if("low".equals(result)){
+            if(height>0&&height<720) return measured+" Kaydedilen yükseklik 720 piksel eşiğinin altında.";
+            if(width>0&&height>=720) return measured+" Yükseklik eşiği karşılanıyor; düşük kalite nedeni ayrıca belirlenemedi.";
+            return measured+" Tam ölçüm yok; düşük kalite nedeni kesinleşmedi.";
+        }
+        return width>0&&height>0?measured:measured+" Tam ölçüm kaydedilmemiş.";
+    }
+    private static String reportMediaErrorClass(String detail){
+        if(detail==null)return "";
+        java.util.regex.Matcher code=java.util.regex.Pattern.compile("MediaPlayer what=(-?\\d+) extra=(-?\\d+)").matcher(detail);
+        if(!code.find())return "";
+        String extra=code.group(2);
+        String reason;
+        switch(extra){
+            case "-1004": reason="Dosya/ağ giriş-çıkış hatası";break;
+            case "-1007": reason="Geçersiz medya biçimi veya bit akışı";break;
+            case "-1010": reason="Medya özelliği desteklenmiyor";break;
+            case "-110": reason="Oynatıcı işlemi zaman aşımı";break;
+            default: reason="Ayrıntılı hata sınıfı belirlenemedi";break;
+        }
+        return "Android hata sınıfı: "+reason+" ("+extra+"); kesin neden tek başına bu kodla belirlenemez.";
+    }
     private String localReportDiagnostics(ScanStore store){
         StringBuilder out=new StringBuilder(LOCAL_DIAGNOSTIC_HEADER);
         int count=0,bytes=0;
         try(android.database.Cursor rows=store.getReadableDatabase().rawQuery(
-            "SELECT name,result,detail FROM queue WHERE result IS NOT NULL AND NOT "+
+            "SELECT name,result,detail,COALESCE(width,0),COALESCE(height,0) FROM queue WHERE result IS NOT NULL AND NOT "+
             "((result='strict_ok' AND COALESCE(height,0)>=720 AND COALESCE(width,0)>0) OR (result='ok' AND COALESCE(height,0)>=720)) "+
             "ORDER BY CASE WHEN result='unverified' THEN 0 ELSE 1 END,id LIMIT 21",null)){
             while(rows.moveToNext()){
-                String line="\n• "+reportDiagnosticText(rows.getString(0),100)+" — "+reportDiagnosticText(rows.getString(1),32)+
-                    "\n  "+reportDiagnosticText(rows.getString(2),300);
+                String result=rows.getString(1),detail=rows.getString(2);
+                String errorClass=reportMediaErrorClass(detail);
+                String line="\n• "+reportDiagnosticText(rows.getString(0),100)+" — "+reportDiagnosticText(result,32)+
+                    "\n  "+reportDiagnosticText(detail,300)+
+                    "\n  "+reportMeasuredResolution(result,rows.getInt(3),rows.getInt(4))+
+                    (errorClass.isEmpty()?"":"\n  "+errorClass);
                 int size=line.getBytes(StandardCharsets.UTF_8).length;
                 if(count>=20||bytes+size>11000){
                     out.append("\nDiğer ayrıntılar SQLite kayıtlarında korunur (rapor gösterim sınırı).");break;
