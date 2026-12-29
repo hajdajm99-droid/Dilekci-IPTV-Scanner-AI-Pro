@@ -524,7 +524,12 @@ public class MainActivity extends Activity {
                 } catch(Exception e) { runOnUiThread(()->{result.setText("Liste indirilemedi veya okunamadı. HTTPS adresini ve liste biçimini kontrol edin.");download.setEnabled(true);countrySearch.setEnabled(true);}); }
             }).start();
         });
-        Button extra = new Button(this); extra.setText("İZİNLİ EK KATALOG EKLE"); addFixedButton(layout,extra); extra.setOnClickListener(v->showExtraCatalogs());
+        LinearLayout jsonRow=new LinearLayout(this);jsonRow.setOrientation(LinearLayout.HORIZONTAL);
+        layout.addView(jsonRow,new LinearLayout.LayoutParams(-1,dp(34)));
+        Button extra=new Button(this);extra.setText("İZİNLİ EK KATALOG");extra.setTextSize(11);extra.setMaxLines(2);extra.setMinHeight(0);extra.setMinimumHeight(0);extra.setPadding(dp(3),0,dp(3),0);
+        jsonRow.addView(extra,new LinearLayout.LayoutParams(0,-1,1));extra.setOnClickListener(v->showExtraCatalogs());
+        Button jsonInbox=new Button(this);jsonInbox.setText("JSON YÜKLE / KAYDET");jsonInbox.setTextSize(11);jsonInbox.setMaxLines(2);jsonInbox.setMinHeight(0);jsonInbox.setMinimumHeight(0);jsonInbox.setPadding(dp(3),0,dp(3),0);
+        jsonRow.addView(jsonInbox,new LinearLayout.LayoutParams(0,-1,1));jsonInbox.setOnClickListener(v->showJsonInboxMenu());
         Button local = new Button(this); local.setText("DOSYADAN YÜKLE (M3U / M3U8 / TXT / ZIP / RAR)"); addFixedButton(layout,local);
         local.setOnClickListener(v -> { Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT); pick.setType("*/*"); pick.addCategory(Intent.CATEGORY_OPENABLE); pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true); startActivityForResult(pick,61); });
         Button scan=new Button(this); scan.setText("KALİTE TESTİNİ BAŞLAT"); addFixedButton(layout,scan);
@@ -610,6 +615,30 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
+        if(request==JSON_INBOX_PICK){
+            if(result==RESULT_OK&&data!=null){
+                LinkedHashSet<Uri> files=new LinkedHashSet<>();
+                if(data.getData()!=null)files.add(data.getData());
+                android.content.ClipData clip=data.getClipData();
+                if(clip!=null)for(int i=0;i<clip.getItemCount();i++){
+                    Uri uri=clip.getItemAt(i).getUri();if(uri!=null)files.add(uri);
+                }
+                readJsonInbox(new ArrayList<>(files));
+            }
+            return;
+        }
+        if(request==BULK_JSON_PICK){
+            if(result==RESULT_OK&&data!=null){
+                LinkedHashSet<Uri> files=new LinkedHashSet<>();
+                if(data.getData()!=null)files.add(data.getData());
+                android.content.ClipData clip=data.getClipData();
+                if(clip!=null)for(int i=0;i<clip.getItemCount();i++){
+                    Uri uri=clip.getItemAt(i).getUri();if(uri!=null)files.add(uri);
+                }
+                confirmBulkCatalog(new ArrayList<>(files),Collections.emptyList());
+            }
+            return;
+        }
         if(request==67){
             if(result==RESULT_OK&&data!=null&&data.getData()!=null)readPublisherDirectory(data.getData());
             return;
@@ -723,7 +752,7 @@ public class MainActivity extends Activity {
             Map<String,String> entries=saved.get(id);
             if(entries==null)continue;
             count+=entries.size();lists++;
-            if(!id.startsWith(WORLD_TV_FOLDER_PREFIX))transferredOnly=false;
+            if(!id.startsWith(WORLD_TV_FOLDER_PREFIX)&&!id.startsWith(BULK_WORLD_PREFIX))transferredOnly=false;
             if(lists<=5)labels.append("\n• ").append(id).append(" (").append(entries.size()).append(")");
         }
         if(lists>5)labels.append("\n+ ").append(lists-5).append(" liste");
@@ -2571,10 +2600,604 @@ public class MainActivity extends Activity {
             });
         }).start();
     }
+    // Explicit, opt-in publisher catalog batch. This does not crawl websites,
+    // download video, alter the original discovery, or start a quality test.
+    private static final int BULK_JSON_PICK=68;
+    private static final String BULK_WORLD_PREFIX="Dünya toplu • ";
+    private static final long BULK_BYTES_LIMIT=64L*1024*1024;
+    private static final Set<String> BULK_COUNTRIES=Collections.unmodifiableSet(new HashSet<>(Arrays.asList(Locale.getISOCountries())));
+    private static final Set<String> BULK_AGE=Collections.unmodifiableSet(new HashSet<>(Arrays.asList("all","general","family","g","tv-g","u")));
+    private static final java.util.regex.Pattern BULK_BLOCKED=java.util.regex.Pattern.compile(
+        "(^|[^a-z0-9])(adult|xxx|porn|nsfw|18plus|18\\+|casino|gambling|betting|bahis|erotik|tobacco|vape|alcohol)([^a-z0-9]|$)");
+    private static final class BulkCatalogRow {
+        final String url,country,metadata;
+        BulkCatalogRow(String url,String country,String metadata){this.url=url;this.country=country;this.metadata=metadata;}
+    }
+    private static final class BulkCatalogBatch {
+        final LinkedHashMap<String,BulkCatalogRow> rows=new LinkedHashMap<>();
+        final ArrayList<String> notes=new ArrayList<>();
+        long read,excluded,duplicates,existing,bytes;
+        int completed,failed,stored,countries;
+        boolean canceled,limit,saveFailed;
+        final ArrayList<String> folderIds=new ArrayList<>();
+    }
+    private static final class BulkCatalogLimit extends IOException {
+        BulkCatalogLimit(){super("Toplu katalog sınırı");}
+    }
+    private android.content.SharedPreferences bulkCatalogPrefs(){
+        return getSharedPreferences("world_bulk_catalog_v1",MODE_PRIVATE);
+    }
+    private static String bulkCategory(String value){
+        String s=Normalizer.normalize(value.trim().toLowerCase(Locale.ROOT),Normalizer.Form.NFD)
+            .replaceAll("\\p{M}","").replace('ı','i');
+        switch(s){
+            case "education":case "egitim":return "Eğitim";
+            case "documentary":case "documentaries":case "belgesel":return "Belgesel";
+            case "kids":case "children":case "cocuk":return "Çocuk";
+            case "weather":case "hava durumu":return "Hava durumu";
+            case "culture":case "kultur":return "Kültür";
+            case "science":case "bilim":return "Bilim";
+            case "public service":case "kamu":return "Kamu hizmeti";
+            case "news":case "haber":return "Haber";
+            default:return null;
+        }
+    }
+    // Reject credentials, tokens, local/numeric hosts, non-HTTPS, redirects
+    // (at download time) and ambiguous URL encodings outside normal URI paths.
+    private static java.net.URI bulkHttps(String value){
+        if(value==null||value.length()>2048||!value.equals(value.trim()))return null;
+        try{
+            java.net.URI u=new java.net.URI(value);
+            String host=u.getHost();
+            if(!"https".equalsIgnoreCase(u.getScheme())||host==null||u.getUserInfo()!=null||
+                u.getRawQuery()!=null||u.getRawFragment()!=null||(u.getPort()!=-1&&u.getPort()!=443))return null;
+            host=host.toLowerCase(Locale.ROOT);
+            if(!host.matches("[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+")||
+                !host.substring(host.lastIndexOf('.')+1).matches("[a-z][a-z0-9-]*")||
+                host.endsWith(".local")||host.endsWith(".localhost")||host.endsWith(".internal")||
+                host.endsWith(".lan")||host.endsWith(".home")||host.endsWith(".test")||
+                host.endsWith(".invalid")||host.endsWith(".onion"))return null;
+            return u;
+        }catch(Exception e){return null;}
+    }
+    private static boolean bulkSamePublisher(String domain,String host){
+        String root=domain.toLowerCase(Locale.ROOT).replaceFirst("^www[.]","");
+        String child=host.toLowerCase(Locale.ROOT);
+        return child.equals(root)||child.endsWith("."+root);
+    }
+    private static BulkCatalogRow bulkValidateRow(JSONObject row,String publisherHost){
+        if(row==null||!Boolean.FALSE.equals(row.opt("is_nsfw"))||!Boolean.TRUE.equals(row.opt("authorized")))return null;
+        if(!(row.opt("country") instanceof String)||!(row.opt("name") instanceof String)||
+            !(row.opt("category") instanceof String)||!(row.opt("age_rating") instanceof String)||
+            !(row.opt("website") instanceof String)||!(row.opt("url") instanceof String))return null;
+        String country=row.optString("country").trim().toUpperCase(Locale.ROOT),name=row.optString("name").trim();
+        String category=bulkCategory(row.optString("category")),age=row.optString("age_rating").trim().toLowerCase(Locale.ROOT);
+        if(!BULK_COUNTRIES.contains(country)||name.isEmpty()||name.length()>160||
+            name.matches("(?s).*\\p{Cntrl}.*")||category==null||!BULK_AGE.contains(age)||
+            BULK_BLOCKED.matcher(name.toLowerCase(Locale.ROOT)).find())return null;
+        java.net.URI website=bulkHttps(row.optString("website")),stream=bulkHttps(row.optString("url"));
+        if(website==null||stream==null||!bulkSamePublisher(website.getHost(),stream.getHost())||
+            (publisherHost!=null&&!bulkSamePublisher(website.getHost(),publisherHost))||
+            stream.getPath()==null||!stream.getPath().toLowerCase(Locale.ROOT).endsWith(".m3u8")||
+            BULK_BLOCKED.matcher((stream.getHost()+"/"+stream.getPath()).toLowerCase(Locale.ROOT)).find())return null;
+        try{
+            String url=stream.normalize().toASCIIString();
+            String metadata=M3U_META+new JSONObject().put("name",name).put("country",country).put("category",category).toString();
+            return new BulkCatalogRow(url,country,metadata);
+        }catch(Exception e){return null;}
+    }
+    private static boolean bulkPublicAddress(java.net.InetAddress ip){
+        if(ip.isAnyLocalAddress()||ip.isLoopbackAddress()||ip.isLinkLocalAddress()||ip.isSiteLocalAddress()||ip.isMulticastAddress())return false;
+        byte[] bytes=ip.getAddress();
+        if(bytes.length==4){
+            int a=bytes[0]&255,b=bytes[1]&255;
+            return a!=0&&a!=10&&a!=127&&a<224&&!(a==100&&b>=64&&b<=127)&&
+                !(a==169&&b==254)&&!(a==172&&b>=16&&b<=31)&&!(a==192&&b==168)&&
+                !(a==198&&(b==18||b==19));
+        }
+        return bytes.length==16&&(bytes[0]&224)==32; // global IPv6 only
+    }
+    private byte[] bulkDownloadJson(String source,java.util.concurrent.atomic.AtomicReference<okhttp3.Call> current,
+                                    java.util.concurrent.atomic.AtomicBoolean stop,int limit)throws Exception{
+        java.net.URI uri=bulkHttps(source);
+        if(uri==null||uri.getPath()==null||!uri.getPath().toLowerCase(Locale.ROOT).endsWith(".json"))throw new IOException();
+        okhttp3.OkHttpClient client=new okhttp3.OkHttpClient.Builder()
+            .dns(host->{
+                List<java.net.InetAddress> addresses=okhttp3.Dns.SYSTEM.lookup(host);
+                for(java.net.InetAddress address:addresses)if(!bulkPublicAddress(address))throw new java.net.UnknownHostException("Genel adres gerekli");
+                return addresses;
+            }).proxy(java.net.Proxy.NO_PROXY).followRedirects(false).followSslRedirects(false)
+            .retryOnConnectionFailure(false).connectTimeout(8,java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(12,java.util.concurrent.TimeUnit.SECONDS).callTimeout(25,java.util.concurrent.TimeUnit.SECONDS)
+            .connectionPool(new okhttp3.ConnectionPool(0,1,java.util.concurrent.TimeUnit.SECONDS)).build();
+        okhttp3.Call call=client.newCall(new okhttp3.Request.Builder().url(uri.toASCIIString()).header("Accept","application/json").build());
+        current.set(call);
+        try{
+            if(stop.get())throw new IOException("İptal");
+            try(okhttp3.Response response=call.execute()){
+                if(response.code()!=200||response.body()==null)throw new IOException();
+                if(response.body().contentLength()>limit)throw new IOException();
+                try(InputStream in=response.body().byteStream()){return bounded(in,limit);}
+            }
+        }finally{current.compareAndSet(call,null);client.connectionPool().evictAll();}
+    }
+    private void bulkParseRows(byte[] bytes,String host,BulkCatalogBatch batch,
+                               java.util.concurrent.atomic.AtomicBoolean stop)throws Exception{
+        JSONArray array=new JSONArray(new String(bytes,StandardCharsets.UTF_8).replaceFirst("^\\uFEFF",""));
+        for(int i=0;i<array.length();i++){
+            if(stop.get()||isDestroyed()||isFinishing())throw new IOException("İptal");
+            batch.read++;
+            BulkCatalogRow row=bulkValidateRow(array.optJSONObject(i),host);
+            if(row==null){batch.excluded++;continue;}
+            if(batch.rows.containsKey(row.url)){batch.duplicates++;continue;}
+            if(batch.rows.size()>=MAX_SCAN_CHANNELS)throw new BulkCatalogLimit();
+            batch.rows.put(row.url,row);
+        }
+    }
+    // One atomic folder transaction for every country; no legacy folder is rewritten
+    // from a stale in-memory snapshot. Scan output uses the existing merge mode.
+    private void bulkCommit(BulkCatalogBatch batch,java.util.concurrent.atomic.AtomicBoolean stop)throws IOException{
+        synchronized(FOLDER_STORAGE_LOCK){
+            if(stop.get()||isDestroyed()||isFinishing()){batch.canceled=true;return;}
+            if(ScanService.running){batch.saveFailed=true;return;}
+            LinkedHashMap<String,LinkedHashMap<String,String>> latest=readFolderStorage(this);
+            for(Map<String,String> old:latest.values())for(String url:old.keySet()){
+                if(batch.rows.remove(url)!=null)batch.existing++;
+            }
+            if(batch.rows.isEmpty())return;
+            TreeMap<String,LinkedHashMap<String,String>> byCountry=new TreeMap<>();
+            for(BulkCatalogRow row:batch.rows.values())
+                byCountry.computeIfAbsent(row.country,k->new LinkedHashMap<>()).put(row.url,row.metadata);
+            String stamp=new java.text.SimpleDateFormat("dd.MM HH:mm:ss",Locale.ROOT).format(new Date());
+            ArrayList<String> ids=new ArrayList<>();
+            for(Map.Entry<String,LinkedHashMap<String,String>> entry:byCountry.entrySet()){
+                String country=new Locale("",entry.getKey()).getDisplayCountry(new Locale("tr","TR"));
+                String id=BULK_WORLD_PREFIX+country+" - "+stamp+" - "+UUID.randomUUID().toString().substring(0,8);
+                latest.put(id,entry.getValue());ids.add(id);
+            }
+            if(stop.get()||isDestroyed()||isFinishing()){batch.canceled=true;return;}
+            if(ScanService.running){batch.saveFailed=true;return;}
+            if(!writeFolderStorage(this,latest)){batch.saveFailed=true;return;}
+            folderRevision++;
+            batch.folderIds.addAll(ids);batch.stored=batch.rows.size();batch.countries=ids.size();
+        }
+    }
+    private String bulkReport(BulkCatalogBatch batch,int count){
+        String state=batch.canceled?"İptal edildi; yeni liste kaydedilmedi":batch.limit?"Sınır aşıldı; yeni liste kaydedilmedi":
+            batch.saveFailed?"Kayıt tamamlanamadı; eski listeler korundu":batch.stored>0?"Yeni listeler kaydedildi":"Yeni uygun kayıt yok";
+        StringBuilder text=new StringBuilder("DÜNYA GENELİ TOPLU KATALOG RAPORU\n")
+            .append(new java.text.SimpleDateFormat("dd.MM.yyyy HH:mm:ss",Locale.ROOT).format(new Date()))
+            .append("\nDurum: ").append(state)
+            .append("\n\nSeçilen JSON: ").append(count).append("\nOkunan katalog: ").append(batch.completed)
+            .append("\nOkunamayan: ").append(batch.failed).append("\nİşlenen satır: ").append(batch.read)
+            .append("\nİzin/yaş/biçim filtresi reddi: ").append(batch.excluded)
+            .append("\nAynı yayın adresi: ").append(batch.duplicates).append("\nÖnceki kayıtlarda bulunan: ").append(batch.existing)
+            .append("\nYeni kaydedilen aday: ").append(batch.stored).append("\nÜlke klasörü: ").append(batch.countries)
+            .append("\n\n720p / 60 saniye kalite testi henüz yapılmadı. Kaynak izin ve yaş bilgisi katalog beyanıdır; kesin doğrulama değildir.");
+        if(!batch.notes.isEmpty()){text.append("\n\nKaynak özeti:");for(String note:batch.notes)text.append("\n").append(note);}
+        if(batch.completed+batch.failed>batch.notes.size())text.append("\nDiğer kaynaklar toplam sayıya dahildir.");
+        return text.toString();
+    }
+    private void showBulkReport(String report){
+        ScrollView scroll=new ScrollView(this);
+        TextView text=new TextView(this);text.setPadding(dp(16),dp(12),dp(16),dp(12));text.setTextSize(14);text.setTextColor(Color.WHITE);text.setText(report);
+        scroll.setFocusable(true);scroll.setFocusableInTouchMode(true);
+        scroll.addView(text);scroll.setBackgroundColor(Color.rgb(15,23,42));
+        android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this).setTitle("Toplu katalog sonucu")
+            .setView(scroll).setNegativeButton("Kapat",null)
+            .setPositiveButton("Özet gönder",(d,w)->{
+                Intent share=new Intent(Intent.ACTION_SEND).setType("text/plain")
+                    .putExtra(Intent.EXTRA_SUBJECT,"Dilekçi toplu katalog raporu").putExtra(Intent.EXTRA_TEXT,report);
+                try{startActivity(Intent.createChooser(share,"Özeti gönder"));}catch(Exception e){Toast.makeText(this,"Paylaşım açılamadı.",Toast.LENGTH_SHORT).show();}
+            }).create();
+        dialog.show();
+        if(dialog.getWindow()!=null)dialog.getWindow().setLayout((int)(getResources().getDisplayMetrics().widthPixels*.90f),(int)(getResources().getDisplayMetrics().heightPixels*.88f));
+        scroll.requestFocus();
+    }
+    private boolean bulkReady(){
+        if(!storageOK||preparingScan||importingExtraCatalog||ScanService.running){
+            Toast.makeText(this,"Önce mevcut işlem veya tarama tamamlansın; kayıtlar korunuyor.",Toast.LENGTH_LONG).show();return false;
+        }
+        return true;
+    }
+    private void startBulkCatalog(List<Uri> files,List<String> sources){
+        if(!bulkReady())return;
+        final int count=files.size()+sources.size();if(count==0)return;
+        preparingScan=true;
+        final java.util.concurrent.atomic.AtomicBoolean stop=new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicReference<okhttp3.Call> current=new java.util.concurrent.atomic.AtomicReference<>();
+        final android.app.AlertDialog progress=new android.app.AlertDialog.Builder(this).setTitle("Dünya geneli toplu katalog")
+            .setMessage("JSON kayıtları hazırlanıyor...").setCancelable(false).setNegativeButton("Durdur",null).create();
+        progress.show();
+        Button cancel=progress.getButton(android.app.AlertDialog.BUTTON_NEGATIVE);
+        cancel.setOnClickListener(v->{stop.set(true);okhttp3.Call call=current.get();if(call!=null)call.cancel();cancel.setEnabled(false);progress.setMessage("İptal ediliyor...");});
+        new Thread(()->{
+            BulkCatalogBatch batch=new BulkCatalogBatch();
+            for(int i=0;i<count;i++){
+                if(stop.get()||isDestroyed()||isFinishing()){batch.canceled=true;break;}
+                int number=i+1; boolean local=i<files.size();
+                String label=(local?"Dosya ":"Katalog ")+number;
+                runOnUiThread(()->{if(!isDestroyed()&&progress.isShowing()&&!stop.get())progress.setMessage("JSON "+number+"/"+count+" işleniyor...");});
+                long before=batch.read,oldExcluded=batch.excluded,oldDuplicates=batch.duplicates;int oldSize=batch.rows.size();
+                try{
+                    long remaining=BULK_BYTES_LIMIT-batch.bytes;
+                    if(remaining<=0)throw new BulkCatalogLimit();
+                    int limit=(int)Math.min(EXTRA_CATALOG_LIMIT,remaining);
+                    byte[] bytes;String host=null;
+                    if(local){
+                        try(InputStream in=getContentResolver().openInputStream(files.get(i))){
+                            if(in==null)throw new IOException();bytes=bounded(in,limit);
+                        }
+                    }else{
+                        String source=sources.get(i-files.size());java.net.URI uri=bulkHttps(source);
+                        if(uri==null)throw new IOException();host=uri.getHost();
+                        bytes=bulkDownloadJson(source,current,stop,limit);
+                    }
+                    batch.bytes+=bytes.length;
+                    bulkParseRows(bytes,host,batch,stop);
+                    batch.completed++;
+                    if(batch.notes.size()<30)batch.notes.add(label+": "+(batch.read-before)+" satır; "+(batch.rows.size()-oldSize)+" aday; "+(batch.excluded-oldExcluded)+" elenen; "+(batch.duplicates-oldDuplicates)+" tekrar");
+                }catch(BulkCatalogLimit e){batch.limit=true;break;}
+                catch(Exception e){
+                    if(stop.get()||isDestroyed()||isFinishing()){batch.canceled=true;break;}
+                    batch.failed++;
+                    if(batch.notes.size()<30)batch.notes.add(label+": okunamadı (erişim, boyut veya biçim)");
+                }
+            }
+            if(stop.get()||isDestroyed()||isFinishing())batch.canceled=true;
+            if(!batch.canceled&&!batch.limit&&!batch.rows.isEmpty()){
+                runOnUiThread(()->{if(!isDestroyed()&&progress.isShowing()){cancel.setEnabled(false);progress.setMessage("Ülke klasörleri güvenli olarak kaydediliyor...");}});
+                try{bulkCommit(batch,stop);}catch(Exception e){batch.saveFailed=true;}
+            }
+            String report=bulkReport(batch,count);
+            boolean savedReport=bulkCatalogPrefs().edit().putString("last_report",report).commit();
+            final String shown=report+(savedReport?"":"\nÖzet rapor kalıcı olarak kaydedilemedi.");
+            runOnUiThread(()->{
+                preparingScan=false;
+                if(isDestroyed()||isFinishing())return;
+                if(progress.isShowing())progress.dismiss();
+                if(!batch.folderIds.isEmpty()){
+                    if(refreshWorldTvFoldersFromDisk()){
+                        selected.clear();selected.addAll(batch.folderIds);selected.retainAll(saved.keySet());renderFolders();
+                    }
+                }
+                publishResearchReport(shown);showBulkReport(shown);
+            });
+        },"DilekciBulkPublisherCatalog").start();
+    }
+    private void confirmBulkCatalog(List<Uri> files,List<String> sources){
+        if(files.isEmpty()&&sources.isEmpty())return;
+        new android.app.AlertDialog.Builder(this).setTitle("Katalog kullanım onayı")
+            .setMessage((files.size()+sources.size())+" JSON seçildi. Sadece yayıncının izin verdiği, tüm yaşlara uygun, açık katalogları kullanın.\n\nBu işlem JSON kayıtlarını kontrol eder; video indirmez, otomatik tarama başlatmaz. 50.000 benzersiz aday sınırı ve önceki kayıtlar korunur.")
+            .setNegativeButton("İptal",null).setPositiveButton("İşle",(d,w)->startBulkCatalog(new ArrayList<>(files),new ArrayList<>(sources))).show();
+    }
+    private void pickBulkSources(){
+        if(!bulkReady())return;
+        ArrayList<String> urls=new ArrayList<>();
+        for(String source:extraCatalogPrefs().getStringSet("urls",Collections.emptySet())){
+            java.net.URI u=bulkHttps(source);
+            if(u!=null&&u.getPath()!=null&&u.getPath().toLowerCase(Locale.ROOT).endsWith(".json"))urls.add(source);
+        }
+        Collections.sort(urls);
+        if(urls.isEmpty()){new android.app.AlertDialog.Builder(this).setTitle("Kayıtlı yayıncı katalogları")
+            .setMessage("Uygun kayıtlı HTTPS JSON adresi yok. İzinli Ek Katalog bölümünden yayıncının kendi izinli JSON kataloğunu ekleyebilir veya çoklu dosya yükleyebilirsiniz.")
+            .setPositiveButton("Kapat",null).show();return;}
+        CharSequence[] labels=new CharSequence[urls.size()];boolean[] chosen=new boolean[urls.size()];
+        for(int i=0;i<urls.size();i++){java.net.URI u=bulkHttps(urls.get(i));String label=u.getHost()+u.getPath();labels[i]=label.length()>110?label.substring(0,110)+"…":label;}
+        android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this).setTitle("Onaylı yayıncı JSON kataloglarını seç")
+            .setMultiChoiceItems(labels,chosen,(d,i,checked)->chosen[i]=checked)
+            .setNegativeButton("İptal",null).setNeutralButton("Tümünü seç",null).setPositiveButton("İndir ve kontrol et",(d,w)->{
+                ArrayList<String> selectedUrls=new ArrayList<>();
+                for(int i=0;i<chosen.length;i++)if(chosen[i])selectedUrls.add(urls.get(i));
+                confirmBulkCatalog(Collections.emptyList(),selectedUrls);
+            }).create();
+        dialog.show();
+        dialog.getButton(android.app.AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v->{
+            boolean all=true;for(boolean checked:chosen)if(!checked){all=false;break;}
+            for(int i=0;i<chosen.length;i++){chosen[i]=!all;dialog.getListView().setItemChecked(i,!all);}
+            ((Button)v).setText(all?"Tümünü seç":"Seçimi kaldır");
+        });
+    }
+    private void showBulkCatalogMenu(){
+        if(!bulkReady())return;
+        new android.app.AlertDialog.Builder(this).setTitle("Dünya geneli toplu katalog")
+            .setItems(new String[]{"JSON dosyalarını toplu yükle","Kayıtlı yayıncı kataloglarını seç ve indir","Son toplu katalog raporu","JSON biçimi ve filtre kuralları"},(d,i)->{
+                if(i==0){
+                    try{Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true);startActivityForResult(pick,BULK_JSON_PICK);}
+                    catch(Exception e){Toast.makeText(this,"Dosya seçici açılamadı.",Toast.LENGTH_SHORT).show();}
+                }else if(i==1)pickBulkSources();
+                else if(i==2){String report=bulkCatalogPrefs().getString("last_report","");showBulkReport(report.isEmpty()?"Henüz toplu katalog raporu yok.":report);}
+                else new android.app.AlertDialog.Builder(this).setTitle("Toplu JSON kuralları")
+                    .setMessage("JSON dizisi: country, name, website, url, authorized, is_nsfw, category, age_rating.\n\nYayıncının doğrulanmış açık izinli HTTPS HLS adresleri; authorized=true, is_nsfw=false; tüm yaşlara uygunluk (all/G/TV-G/family/general/U) ve desteklenen kategori (eğitim, belgesel, çocuk, kültür, bilim, hava durumu, kamu veya haber) gerekir. Eksik veya belirsiz kayıtlar bu yeni moda alınmaz. Eski JSON sistemi korunur.\n\nDosya başına 8 MB, toplam 64 MB; en fazla 50.000 benzersiz aday. Ülke ve kategori bilgileri mevcut kayıt biçiminde korunur.")
+                    .setPositiveButton("Kapat",null).show();
+            }).setNegativeButton("Geri",(d,w)->showCatalogFileMenu()).show();
+    }
+
+    // Unified local JSON inbox. Reports are separate from all channel/list storage.
+    // Repository documents are counted only; no addresses, code or plugins are stored,
+    // invoked, opened or forwarded. Only the existing strict publisher path can import media.
+    private static final int JSON_INBOX_PICK=69,JSON_INBOX_CAP=100,JSON_INBOX_FILES=20;
+    private boolean readingJsonInbox=false;
+    private android.content.SharedPreferences jsonInboxPrefs(){
+        return getSharedPreferences("json_inbox_reports_v1",MODE_PRIVATE);
+    }
+    private static final class JsonInboxInfo {
+        final String kind,report;
+        final boolean publisherCandidate;
+        JsonInboxInfo(String kind,String report,boolean publisherCandidate){
+            this.kind=kind;this.report=report;this.publisherCandidate=publisherCandidate;
+        }
+    }
+    private static String jsonInboxRepoReport(JSONObject root)throws Exception{
+        if(!Integer.valueOf(1).equals(root.opt("version")))throw new IOException("Sürüm");
+        JSONArray rows=root.getJSONArray("repos");
+        if(rows.length()<1||rows.length()>250)throw new IOException("Sayı");
+        int plugins=0,addons=0,repos=0,duplicates=0;
+        HashSet<String> names=new HashSet<>();
+        for(int i=0;i<rows.length();i++){
+            JSONObject row=rows.getJSONObject(i);
+            Object name=row.opt("name");
+            if(!(name instanceof String)||((String)name).trim().isEmpty()||((String)name).length()>160)throw new IOException("Ad");
+            String platform=row.optString("platform");
+            if(!platform.equals(row.optString("type")))throw new IOException("Tür");
+            if("cloudstream".equals(platform))repos++;
+            else if("nuvio".equals(platform)&&"plugin".equals(row.optString("nuvioKind")))plugins++;
+            else if("nuvio".equals(platform)&&"addon".equals(row.optString("nuvioKind")))addons++;
+            else throw new IOException("Tür");
+            if(!names.add(((String)name).trim().toLowerCase(Locale.ROOT).replaceAll("\\s+"," ")))duplicates++;
+        }
+        return "Toplam inceleme kaydı: "+rows.length()+"\nNuvio Plugin: "+plugins+"\nNuvio Addon: "+addons
+            +"\nCloudStream depo: "+repos+"\nTekrarlanan ad: "+duplicates
+            +"\n\nYalnızca sayısal inceleme. Yayın izni ve içerik doğrulanmadı. Adresler ve kod alınmadı; eklenti etkinleştirilmedi.";
+    }
+    private JsonInboxInfo classifyJsonInbox(String raw)throws Exception{
+        raw=raw.replaceFirst("^\\uFEFF","").trim();
+        if(raw.startsWith("{")){
+            JSONObject root=new JSONObject(raw);
+            String schema=root.optString("schema");
+            if("dilekci.catalog.review_inventory.v1".equals(schema))
+                return new JsonInboxInfo("İnceleme envanteri",summarizeReviewInventory(raw),false);
+            if("dilekci.review.summary.v1".equals(schema)){
+                validateSharedReviewSummary(root);
+                return new JsonInboxInfo("Ortak inceleme özeti","Toplam inceleme kaydı: "+root.getInt("total")
+                    +"\nNuvio Plugin: "+root.getInt("plugins")+"\nNuvio Addon: "+root.getInt("addons")
+                    +"\nCloudStream depo: "+root.getInt("repositories")+"\nTekrarlanan ad: "+root.getInt("duplicates")
+                    +"\n\nYalnızca sayısal özet. Yayın izni ve içerik doğrulanmadı.",false);
+            }
+            if(root.has("directories")&&root.has("publisher_live_pages")){
+                summarizePublisherDirectory(raw); // validates structure; directory URLs are not archived here
+                JSONArray directories=root.getJSONArray("directories"),pages=root.getJSONArray("publisher_live_pages");
+                StringBuilder report=new StringBuilder("Kurum dizinleri: ").append(directories.length())
+                    .append("\nYayıncı sayfaları: ").append(pages.length()).append("\nM3U'ya alınan kanal: 0");
+                int shown=0;
+                for(JSONArray group:Arrays.asList(directories,pages))for(int i=0;i<group.length()&&shown<15;i++){
+                    JSONObject row=group.getJSONObject(i);
+                    String name=row.getString("name"),region=row.getString("region");
+                    if(name.contains("://")||region.contains("://"))continue;
+                    report.append("\n• ").append(name).append(" — ").append(region);shown++;
+                }
+                if(directories.length()+pages.length()>shown)report.append("\nDiğer kayıt: ").append(directories.length()+pages.length()-shown);
+                report.append("\n\nYalnızca başvuru raporu. Yayın adresleri arşivlenmedi; taramaya aktarılmadı.");
+                return new JsonInboxInfo("Yayıncı başvuru dizini",report.toString(),false);
+            }
+            if(root.has("repos")&&!root.has("schema"))
+                return new JsonInboxInfo("Depo / eklenti incelemesi",jsonInboxRepoReport(root),false);
+            throw new IOException("Desteklenmeyen JSON türü");
+        }
+        if(raw.startsWith("[")){
+            JSONArray rows=new JSONArray(raw);
+            if(rows.length()<1||rows.length()>MAX_SCAN_CHANNELS)throw new IOException("Katalog sınırı");
+            int allowed=0,rejected=0,duplicates=0;
+            boolean hasPublisherFields=false;
+            HashSet<String> urls=new HashSet<>();
+            for(int i=0;i<rows.length();i++){
+                JSONObject row=rows.optJSONObject(i);
+                if(row!=null&&row.has("country")&&row.has("name")&&row.has("website")&&row.has("url"))hasPublisherFields=true;
+                BulkCatalogRow candidate=bulkValidateRow(row,null);
+                if(candidate==null)rejected++;
+                else if(!urls.add(candidate.url))duplicates++;
+                else allowed++;
+            }
+            if(!hasPublisherFields)throw new IOException("Desteklenmeyen dizi");
+            return new JsonInboxInfo("Yayıncı kataloğu ön kontrolü","Toplam satır: "+rows.length()
+                +"\nBiçim ve beyan filtresini geçen: "+allowed+"\nElenen: "+rejected+"\nTekrarlanan: "+duplicates
+                +"\n\nBu ön rapor kanal kaydetmez. İzin ve içerik uygunluğu yayıncıdan doğrulanmalıdır. "
+                +"Yalnızca ek onayla mevcut sıkı katalog işleme adımına geçilebilir.",allowed>0);
+        }
+        throw new IOException("JSON biçimi");
+    }
+    private static String jsonInboxHash(byte[] contents)throws Exception{
+        byte[] bytes=java.security.MessageDigest.getInstance("SHA-256").digest(contents);
+        StringBuilder out=new StringBuilder(64);
+        for(byte b:bytes){int n=b&255;out.append(Character.forDigit(n>>>4,16)).append(Character.forDigit(n&15,16));}
+        return out.toString();
+    }
+    private String jsonInboxLabel(Uri uri,int index){
+        String name="JSON dosyası "+index;
+        try(android.database.Cursor cursor=getContentResolver().query(uri,
+                new String[]{android.provider.OpenableColumns.DISPLAY_NAME},null,null,null)){
+            if(cursor!=null&&cursor.moveToFirst()&&cursor.getString(0)!=null){
+                String raw=cursor.getString(0).trim();
+                // A document name is only a label, never interpreted as a path or link.
+                if(!raw.isEmpty()&&!raw.contains("://")&&!raw.contains("/")&&!raw.contains("\\")){
+                    raw=raw.replaceAll("[\\p{Cntrl}\\p{Cf}]"," ");
+                    name=raw.length()>96?raw.substring(0,96):raw;
+                }
+            }
+        }catch(Exception ignored){}
+        return name;
+    }
+    private JSONArray jsonInboxReadArchive()throws Exception{
+        JSONArray rows=new JSONArray(jsonInboxPrefs().getString("reports","[]"));
+        if(rows.length()>JSON_INBOX_CAP)throw new IOException("Arşiv sınırı");
+        HashSet<String> ids=new HashSet<>();
+        for(int i=0;i<rows.length();i++){
+            JSONObject item=rows.getJSONObject(i);
+            String id=item.getString("id");
+            if(!id.matches("[0-9a-f]{64}")||!ids.add(id)||item.getString("label").length()>96
+                ||item.getString("kind").length()>80||item.getString("report").length()>4096
+                ||item.getString("date").length()>40)throw new IOException("Arşiv biçimi");
+        }
+        return rows;
+    }
+    private void showJsonInboxMenu(){
+        if(readingJsonInbox)return;
+        new android.app.AlertDialog.Builder(this).setTitle("JSON yükle ve kaydet")
+            .setItems(new String[]{"JSON dosyası seç (tek / çoklu)","Kayıtlı JSON raporları","Son yayın kataloğu sonucu"},(d,i)->{
+                if(i==0){
+                    if(!bulkReady())return;
+                    try{Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true);
+                        startActivityForResult(pick,JSON_INBOX_PICK);
+                    }catch(Exception e){Toast.makeText(this,"Dosya seçici açılamadı.",Toast.LENGTH_SHORT).show();}
+                }else if(i==1)showJsonInboxArchive();
+                else{String report=bulkCatalogPrefs().getString("last_report","");
+                    showBulkReport(report.isEmpty()?"Henüz yayın kataloğu işlenmedi.":report);}
+            }).setNegativeButton("Kapat",null).show();
+    }
+    private void readJsonInbox(List<Uri> files){
+        if(files.isEmpty()||readingJsonInbox||!bulkReady())return;
+        if(files.size()>JSON_INBOX_FILES){
+            Toast.makeText(this,"Tek seferde en fazla 20 JSON dosyası seçin.",Toast.LENGTH_LONG).show();return;
+        }
+        readingJsonInbox=true;preparingScan=true;
+        final java.util.concurrent.atomic.AtomicBoolean stopped=new java.util.concurrent.atomic.AtomicBoolean(false);
+        final android.app.AlertDialog progress=new android.app.AlertDialog.Builder(this).setTitle("JSON dosyaları okunuyor")
+            .setMessage("Dosya türleri tanınıyor...").setCancelable(false).setNegativeButton("Durdur",null).create();
+        progress.show();
+        Button stopButton=progress.getButton(android.app.AlertDialog.BUTTON_NEGATIVE);
+        stopButton.setOnClickListener(v->{stopped.set(true);stopButton.setEnabled(false);progress.setMessage("İptal ediliyor...");});
+        new Thread(()->{
+            int added=0,repeated=0,rejected=0,full=0;long bytesUsed=0;
+            ArrayList<Uri> candidates=new ArrayList<>();
+            StringBuilder filesReport=new StringBuilder();
+            boolean savedOk=false;
+            try{
+                JSONArray archive=jsonInboxReadArchive();
+                HashSet<String> ids=new HashSet<>();
+                for(int i=0;i<archive.length();i++)ids.add(archive.getJSONObject(i).getString("id"));
+                for(int i=0;i<files.size();i++){
+                    if(stopped.get()||isDestroyed()||isFinishing())throw new IOException("İptal");
+                    final int n=i+1;Uri uri=files.get(i);
+                    String label=jsonInboxLabel(uri,n);
+                    runOnUiThread(()->{if(!isDestroyed()&&progress.isShowing()&&!stopped.get())progress.setMessage("Dosya "+n+"/"+files.size());});
+                    try{
+                        long remaining=BULK_BYTES_LIMIT-bytesUsed;
+                        if(remaining<=0)throw new IOException("Toplam boyut");
+                        byte[] bytes;
+                        try(InputStream in=getContentResolver().openInputStream(uri)){
+                            if(in==null)throw new IOException("Dosya");
+                            bytes=bounded(in,(int)Math.min(EXTRA_CATALOG_LIMIT,remaining));
+                        }
+                        bytesUsed+=bytes.length;
+                        String hash=jsonInboxHash(bytes);
+                        JsonInboxInfo info=classifyJsonInbox(new String(bytes,StandardCharsets.UTF_8));
+                        String status;
+                        if(ids.contains(hash)){repeated++;status="Önceden kayıtlı";}
+                        else if(archive.length()>=JSON_INBOX_CAP){full++;status="Arşiv dolu; kaydedilmedi";}
+                        else{
+                            JSONObject row=new JSONObject().put("id",hash).put("label",label).put("kind",info.kind)
+                                .put("report",info.report).put("date",new java.text.SimpleDateFormat("dd.MM.yyyy HH:mm",Locale.ROOT).format(new Date()));
+                            archive.put(row);ids.add(hash);added++;status="Rapor hazır";
+                        }
+                        // Duplicate catalog reports may be retried explicitly; the channel
+                        // importer performs its own independent URL deduplication.
+                        if(info.publisherCandidate)candidates.add(uri);
+                        filesReport.append("\n• ").append(label).append("\n  ").append(info.kind).append(" — ").append(status);
+                    }catch(Exception e){
+                        rejected++;filesReport.append("\n• ").append(label).append(" — okunamadı veya desteklenmeyen biçim");
+                    }
+                }
+                if(!stopped.get()&&!isDestroyed()&&!isFinishing())savedOk=added==0||jsonInboxPrefs().edit().putString("reports",archive.toString()).commit();
+            }catch(Exception ignored){}
+            final boolean ok=savedOk;
+            final String report="Seçilen dosya: "+files.size()+"\nYeni kayıtlı rapor: "+(ok?added:0)
+                +"\nÖnceden kayıtlı: "+repeated+"\nOkunamayan / desteklenmeyen: "+rejected
+                +"\nArşiv dolu: "+full+"\nYayıncı ön filtresini geçen dosya: "+candidates.size()
+                +(ok?"":stopped.get()?"\nİşlem durduruldu; yeni raporlar kaydedilmedi.":"\nArşiv yazılamadı; eski raporlar değişmedi.")+"\n"+filesReport
+                +(ok?"\n\nYalnızca raporlar kaydedildi. Kanal kayıtları değişmedi.":"\n\nKanal kayıtları değişmedi.");
+            runOnUiThread(()->{
+                readingJsonInbox=false;preparingScan=false;
+                if(isDestroyed()||isFinishing())return;
+                if(progress.isShowing())progress.dismiss();
+                android.app.AlertDialog.Builder dialog=new android.app.AlertDialog.Builder(this).setTitle("JSON yükleme sonucu")
+                    .setMessage(report).setNegativeButton("Kapat",null)
+                    .setNeutralButton("Kayıtlar",(d,w)->showJsonInboxArchive());
+                if(ok&&!candidates.isEmpty())dialog.setPositiveButton("İzinli katalog kontrolü",(d,w)->confirmBulkCatalog(candidates,Collections.emptyList()));
+                dialog.show();
+            });
+        },"DilekciJsonInbox").start();
+    }
+    private void showJsonInboxArchive(){
+        if(readingJsonInbox)return;
+        try{
+            JSONArray rows=jsonInboxReadArchive();
+            if(rows.length()==0){
+                new android.app.AlertDialog.Builder(this).setTitle("Kayıtlı JSON raporları")
+                    .setMessage("Henüz JSON raporu kaydedilmedi.").setPositiveButton("Tamam",(d,w)->showJsonInboxMenu()).show();return;
+            }
+            ArrayList<JSONObject> ordered=new ArrayList<>();
+            CharSequence[] labels=new CharSequence[rows.length()];
+            for(int i=rows.length()-1;i>=0;i--){
+                JSONObject row=rows.getJSONObject(i);
+                int at=ordered.size();ordered.add(row);
+                labels[at]=row.getString("label")+"\n"+row.getString("kind")+" • "+row.getString("date");
+            }
+            new android.app.AlertDialog.Builder(this).setTitle("Kayıtlı JSON raporları ("+rows.length()+"/"+JSON_INBOX_CAP+")")
+                .setItems(labels,(d,i)->showJsonInboxRecord(ordered.get(i)))
+                .setNegativeButton("Geri",(d,w)->showJsonInboxMenu()).show();
+        }catch(Exception e){
+            new android.app.AlertDialog.Builder(this).setTitle("Kayıtlı JSON raporları")
+                .setMessage("Arşiv okunamadı. Üzerine yazılmadı.").setPositiveButton("Kapat",null).show();
+        }
+    }
+    private void showJsonInboxRecord(JSONObject row){
+        try{
+            String label=row.getString("label"),kind=row.getString("kind"),report=row.getString("report"),id=row.getString("id");
+            android.app.AlertDialog.Builder dialog=new android.app.AlertDialog.Builder(this).setTitle(label)
+                .setMessage(kind+"\n"+row.getString("date")+"\n\n"+report)
+                .setNegativeButton("Geri",(d,w)->showJsonInboxArchive())
+                .setNeutralButton("Raporu sil",(d,w)->new android.app.AlertDialog.Builder(this)
+                    .setTitle("JSON raporunu sil")
+                    .setMessage("Yalnızca bu arşiv raporu silinecek. Asıl JSON, kanallar ve diğer kayıtlar korunacak.")
+                    .setNegativeButton("İptal",(a,b)->showJsonInboxRecord(row))
+                    .setPositiveButton("Sil",(a,b)->deleteJsonInboxReport(id)).show());
+            // Existing shared-summary workflow remains explicit. A test report does not
+            // automatically overwrite an earlier shared report or connected document.
+            if("İnceleme envanteri".equals(kind))dialog.setPositiveButton("Ortak özete hazırla",(d,w)->
+                new android.app.AlertDialog.Builder(this).setTitle("Ortak özet için seç")
+                    .setMessage("Bu inceleme özeti mevcut yerel inceleme raporu olarak seçilecek. Arşivdeki diğer raporlar ve bağlı ortak dosya değişmeyecek.")
+                    .setNegativeButton("İptal",(a,b)->showJsonInboxRecord(row))
+                    .setPositiveButton("Seç",(a,b)->{
+                        boolean ok=false;
+                        try{makeSharedReviewSummary(report);ok=reviewInventoryPrefs().edit().putString("report",report).commit();}catch(Exception ignored){}
+                        Toast.makeText(this,ok?"Özet hazır. Ortak özet dosyası oluştur seçeneğini kullanabilirsiniz.":"Özet hazırlanamadı.",Toast.LENGTH_LONG).show();
+                        showJsonInboxArchive();
+                    }).show());
+            dialog.show();
+        }catch(Exception e){showJsonInboxArchive();}
+    }
+    private void deleteJsonInboxReport(String id){
+        if(readingJsonInbox)return;
+        boolean ok=false;
+        try{
+            JSONArray old=jsonInboxReadArchive(),next=new JSONArray();
+            for(int i=0;i<old.length();i++){
+                JSONObject row=old.getJSONObject(i);
+                if(!id.equals(row.getString("id")))next.put(row);
+            }
+            ok=jsonInboxPrefs().edit().putString("reports",next.toString()).commit();
+        }catch(Exception ignored){}
+        Toast.makeText(this,ok?"Rapor silindi.":"Rapor silinemedi.",Toast.LENGTH_SHORT).show();showJsonInboxArchive();
+    }
+
     private void showCatalogFileMenu(){
-        String[] options={"İzinli JSON kaynak kataloğu yükle","World TV envanterini karşılaştır","Son kayıtlı karşılaştırma","Scanner envanterini dışa aktar","Ek inceleme envanterini oku","Son ek envanter raporu","Ortak özet dosyası oluştur","Ortak özet bağlantısını kaldır","Ortak yayıncı kaynak dizini (JSON)"};
+        String[] options={"İzinli JSON kaynak kataloğu yükle","World TV envanterini karşılaştır","Son kayıtlı karşılaştırma","Scanner envanterini dışa aktar","Ek inceleme envanterini oku","Son ek envanter raporu","Ortak özet dosyası oluştur","Ortak özet bağlantısını kaldır","Ortak yayıncı kaynak dizini (JSON)","Dünya geneli toplu katalog","JSON yükle ve kaydet"};
         new android.app.AlertDialog.Builder(this).setTitle("Katalog dosyası")
             .setItems(options,(d,i)->{
+                if(i==10){showJsonInboxMenu();return;}
+                if(i==9){showBulkCatalogMenu();return;}
                 if(i==3){showScannerInventoryExport();return;}
                 if(i==5){showSavedReviewInventory();return;}
                 if(i==6){createSharedReviewDocument();return;}
