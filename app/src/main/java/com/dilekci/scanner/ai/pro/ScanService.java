@@ -105,7 +105,7 @@ public class ScanService extends Service {
     private Messenger replies;
     // Diagnostic state stays on the existing scan worker; never changes test outcomes.
     private long diagnosticStartedAt, diagnosticPhaseAt, diagnosticLongestMs;
-    private String diagnosticPhase="", diagnosticPrevious="", diagnosticLongestPhase="";
+    private String diagnosticPhase="", diagnosticPrevious="", diagnosticLongestPhase="", diagnosticLastActivePhase="";
     private String diagnosis(){
         if(diagnosticStartedAt==0)return "";
         long elapsed=Math.max(0,diagnosticPhaseAt-diagnosticStartedAt)/1000;
@@ -116,6 +116,7 @@ public class ScanService extends Service {
         diagnosticStartedAt=diagnosticPhaseAt=SystemClock.elapsedRealtime();
         diagnosticLongestMs=0;diagnosticLongestPhase="";
         diagnosticPhase="Oynatıcıya istek gönderiliyor";
+        diagnosticLastActivePhase=diagnosticPhase;
     }
     private void recordDiagnosticPhase(long now){
         if(diagnosticStartedAt==0)return;
@@ -130,6 +131,8 @@ public class ScanService extends Service {
         long now=SystemClock.elapsedRealtime();
         recordDiagnosticPhase(now);
         diagnosticPhase=phase;diagnosticPhaseAt=now;
+        // The player reports cleanup immediately before RESULT. Preserve the actual test phase.
+        if(!"Test bitti / oynatıcı kapatılıyor".equals(phase))diagnosticLastActivePhase=phase;
     }
     private void closeDiagnosis(String state){
         if(diagnosticStartedAt==0)return;
@@ -139,6 +142,21 @@ public class ScanService extends Service {
         diagnosticPrevious=state+" / "+elapsed+" sn; en uzun: "+diagnosticLongestPhase
                 +" "+(diagnosticLongestMs/1000)+" sn";
         diagnosticStartedAt=0;diagnosticPhaseAt=0;diagnosticPhase="";
+    }
+
+    // Diagnostic labels indicate the observed phase, not an inferred network cause.
+    private String detailedOutcome(String result,String detail){
+        String original=(detail==null||detail.trim().isEmpty())?"Oynatıcı ayrıntılı neden bildirmedi":detail;
+        if(diagnosticStartedAt==0||diagnosticLastActivePhase.isEmpty())return original;
+        String phase=diagnosticLastActivePhase;
+        if("timeout".equals(result)){
+            if("Bağlantı ve hazırlık".equals(phase))
+                return "Zaman aşımı: bağlantı/hazırlık tamamlanmadı; kesin neden bilinmiyor | "+original;
+            if("İlk görüntü bekleniyor".equals(phase))
+                return "Zaman aşımı: hazırlık sonrası ilk görüntü oluşmadı | "+original;
+            return "Zaman aşımı aşaması: "+phase+" | "+original;
+        }
+        return original+" | Son test aşaması: "+phase;
     }
 
     private void connect(){
@@ -208,7 +226,7 @@ public class ScanService extends Service {
     private final LinkedHashMap<String,String> passed=new LinkedHashMap<>();
     private final Map<String,String> bestUrl=new HashMap<>();
     private final Map<String,Long> bestQuality=new HashMap<>();
-    private int duplicates, systemDeferred, legacyPassed, unverified;
+    private int strictPassed, duplicates, systemDeferred, legacyPassed, unverified, otherResults;
     // Same channel identity rules; compile patterns once instead of once per result.
     private static final java.util.regex.Pattern CHANNEL_SPACE=java.util.regex.Pattern.compile("\\s+");
     private static final java.util.regex.Pattern CHANNEL_QUALITY=java.util.regex.Pattern.compile("(?:[ _-]+(?:uhd|fhd|hd|sd|4k|2160p|1080p|720p|480p))+$");
@@ -219,8 +237,17 @@ public class ScanService extends Service {
     }
     private int total;
     private String currentUrl, currentName;
-    private int index, token, failed, lowQuality, stalled, timedOut, saveErrors;
-    private String counters(){return " | Sıkı test başarılı: "+passed.size()+" | Eski test: "+legacyPassed+" | Doğrulanamadı: "+unverified+" | Hata: "+failed+" | Tekrarlanan: "+duplicates+" | Düşük kalite: "+lowQuality+" | Takılan: "+stalled+" | Zaman aşımı: "+timedOut+" | Sistem hatası: "+systemDeferred+" | Kayıt hatası: "+saveErrors+" | Kurtarma: "+recoveries+(lastDetail.isEmpty()?"":" | Oynatıcı: "+lastDetail)+(lastSaveError.isEmpty()?"":" | Kayıt: "+lastSaveError);}
+    private int index, token, playbackErrors, lowQuality, stalled, timedOut, saveErrors;
+    private String counters(){
+        return " | Sıkı test (ham): "+strictPassed+" | Benzersiz başarılı: "+passed.size()
+            +" | Tekrarlanan: "+duplicates+" | Eski test: "+legacyPassed
+            +" | Doğrulanamadı: "+unverified+" | Açılmayan / hata: "+playbackErrors
+            +" | Düşük kalite: "+lowQuality+" | Takılan: "+stalled+" | Zaman aşımı: "+timedOut
+            +" | Sistem hatası: "+systemDeferred+" | Diğer: "+otherResults
+            +" | Kayıt hatası: "+saveErrors+" | Kurtarma: "+recoveries
+            +(lastDetail.isEmpty()?"":" | Oynatıcı: "+lastDetail)
+            +(lastSaveError.isEmpty()?"":" | Kayıt: "+lastSaveError);
+    }
     private Uri exportUri;
     private String exportName;
     private boolean exportPublished, exportRecreated, mergedFinalOnly;
@@ -272,9 +299,9 @@ public class ScanService extends Service {
     }
     private void begin(){
         if(destroyed||!running)return;
-        diagnosticStartedAt=diagnosticPhaseAt=0;diagnosticPhase=diagnosticPrevious="";
+        diagnosticStartedAt=diagnosticPhaseAt=0;diagnosticPhase=diagnosticPrevious=diagnosticLastActivePhase="";
         token++;disconnect();inFlight=false;recoveries=connectionFailures=consecutiveErrors=0;checkingRecovery=false;lastDetail=lastSaveError="";
-        closeStore();passed.clear();bestUrl.clear();bestQuality.clear();retryCount=dirtyCount=systemRetries=0;currentUrl=currentName=null;dirty=false;lastSavedAt=SystemClock.elapsedRealtime();nextExportAttemptAt=0;exportFailureStreak=0;index=0;duplicates=systemDeferred=legacyPassed=unverified=0;failed=lowQuality=stalled=timedOut=saveErrors=0;exportUri=null;exportPublished=false;exportRecreated=false;mergedFinalOnly=false;exportName="DILEKCI_BASARILI_SIKI_"+System.currentTimeMillis()+".m3u";
+        closeStore();passed.clear();bestUrl.clear();bestQuality.clear();retryCount=dirtyCount=systemRetries=0;currentUrl=currentName=null;dirty=false;lastSavedAt=SystemClock.elapsedRealtime();nextExportAttemptAt=0;exportFailureStreak=0;index=0;strictPassed=duplicates=systemDeferred=legacyPassed=unverified=otherResults=0;playbackErrors=lowQuality=stalled=timedOut=saveErrors=0;exportUri=null;exportPublished=false;exportRecreated=false;mergedFinalOnly=false;exportName="DILEKCI_BASARILI_SIKI_"+System.currentTimeMillis()+".m3u";
         try {
             store=new ScanStore(this);
             synchronized(QUEUE_LOCK){
@@ -331,6 +358,7 @@ public class ScanService extends Service {
     private void playCurrent(){
         if(!running||destroyed||inFlight||remote==null||currentUrl==null)return;
         inFlight=true;int t=++token;
+        lastDetail=""; // Do not display the previous channel's error as the current one.
         startDiagnosis();
         update("Test: "+currentName+" | "+(index+1)+"/"+total+counters()+diagnosis());
         Message m=Message.obtain(null,PlayerService.PLAY);m.arg1=t;m.replyTo=replies;
@@ -339,13 +367,16 @@ public class ScanService extends Service {
         try{remote.send(m);}catch(Exception e){recover("Oynatıcı bağlantısı kesildi");}
     }
     private void finish(String result,int width,int height,String detail){
+        boolean failure=!"strict_ok".equals(result)&&!"ok".equals(result);
+        String outcomeDetail=failure?detailedOutcome(result,detail):"";
+        lastDetail=outcomeDetail;
         closeDiagnosis(result);
         handler.removeCallbacks(deadline);inFlight=false;token++;
         // Persist only this attempt's diagnostic detail, atomically with its result.
         // The player supplies fixed diagnostic text, not URLs or credentials.
         String savedDetail=null;
-        if(!"strict_ok".equals(result)&&!"ok".equals(result)){
-            savedDetail=(detail==null||detail.trim().isEmpty())?"Oynatıcı ayrıntılı neden bildirmedi":detail;
+        if(failure){
+            savedDetail=outcomeDetail;
             if(!diagnosticPrevious.isEmpty())savedDetail+=" | "+diagnosticPrevious;
         }
         try{store.complete(currentId,result,width,height,savedDetail);}catch(Exception e){end("SQLite kayıt hatası; kanal beklemede."+counters());return;}
@@ -358,11 +389,12 @@ public class ScanService extends Service {
     private void recordResult(String result,int width,int height,String u,String name){
         if("system_deferred".equals(result)){systemDeferred++;return;}
         if("ok".equals(result)&&height>=720){legacyPassed++;return;}
-        if("unverified".equals(result)){unverified++;failed++;return;}
+        if("unverified".equals(result)||("strict_ok".equals(result)&&(height<720||width<=0))){unverified++;return;}
         if("strict_ok".equals(result)&&height>=720&&width>0){
+            strictPassed++;
             String key=channelKey(name,u);long quality=(long)height*100000L+width;
             String previous=bestUrl.get(key);
-            if(previous!=null){duplicates++;failed++;}
+            if(previous!=null)duplicates++;
             if(previous==null||quality>bestQuality.get(key)){
                 if(previous!=null)passed.remove(previous);
                 passed.put(u,name);bestUrl.put(key,u);bestQuality.put(key,quality);
@@ -370,7 +402,11 @@ public class ScanService extends Service {
 
 
             }
-        }else{failed++;if("low".equals(result))lowQuality++;if("stalled".equals(result))stalled++;if("timeout".equals(result))timedOut++;}
+        }else if("low".equals(result)||"ok".equals(result))lowQuality++;
+        else if("stalled".equals(result))stalled++;
+        else if("timeout".equals(result))timedOut++;
+        else if("error".equals(result))playbackErrors++;
+        else otherResults++;
     }
     private void maybeFlushResults(){
         if(mergedFinalOnly||!dirty)return;
