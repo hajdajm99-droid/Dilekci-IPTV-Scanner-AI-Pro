@@ -137,6 +137,11 @@ public class MainActivity extends Activity {
         sources.put("https://cdn-live.dltv.ac.th/dltv13.m3u8", new String[]{"DLTV 13","TH","eğitim"});
         sources.put("https://cdn-live.dltv.ac.th/dltv14.m3u8", new String[]{"DLTV 14","TH","eğitim"});
         sources.put("https://cdn-live.dltv.ac.th/dltv15.m3u8", new String[]{"DLTV 15","TH","eğitim"});
+        // Public news/sports candidate endpoints, fixed exact matches.
+        sources.put("https://live.france24.com/hls/live/2037222-b/F24_AR_HI_HLS/master_5000.m3u8", new String[]{"France 24 Arabic","FR","haber"});
+        sources.put("https://live.france24.com/hls/live/2037220-b/F24_ES_HI_HLS/master_5000.m3u8", new String[]{"France 24 Español","FR","haber"});
+        sources.put("https://directes-tv-int.3catdirectes.cat/live-content/canal324-hls/master.m3u8", new String[]{"3CatInfo","ES","haber"});
+        sources.put("https://directes-tv-int.3catdirectes.cat/live-content/esport3-hls/master.m3u8", new String[]{"Esport3","ES","spor"});
         // Publisher documents direct IPTV playback: https://tv.vectorstudios.uk/about.html
         sources.put("https://stream.vectorstudios.uk/stream/channels/ed2cdf9d-a6e6-4750-bf47-14151e113333.m3u8?mode=hls", new String[]{"VectorText","GB","haber"});
         return sources;
