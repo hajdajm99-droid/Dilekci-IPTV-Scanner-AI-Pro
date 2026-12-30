@@ -418,7 +418,7 @@ public class MainActivity extends Activity {
         command.setSingleLine(true);
         command.setTextColor(Color.WHITE);
         command.setHintTextColor(Color.LTGRAY);
-        command.setHint("Ülke adı veya Türkçe AI komutu");
+        command.setHint("Örn. Almanya kanallarını ara");
         command.setTextSize(14); layout.addView(command,new LinearLayout.LayoutParams(-1,dp(34)));
         Button countrySearch=new Button(this); countrySearch.setText("ÜLKE BAZLI KANAL ARA"); LinearLayout aiRow=new LinearLayout(this); aiRow.setOrientation(LinearLayout.HORIZONTAL); layout.addView(aiRow,new LinearLayout.LayoutParams(-1,dp(34)));
         countrySearch.setTextSize(12); aiRow.addView(countrySearch,new LinearLayout.LayoutParams(0,-1,1));
@@ -451,29 +451,7 @@ public class MainActivity extends Activity {
         result = new TextView(this); result.setTextColor(Color.WHITE); result.setTextSize(14); result.setText("Yayın listesi bekleniyor.");
         countrySearch.setOnClickListener(v -> {
             String query=command.getText().toString().trim();
-            dispatchCommonAi(query,countrySearch,download,()->{
-            String worldQuery=normalize(query);
-            if(worldQuery.equals("dunya") || worldQuery.contains("tum dunya") || worldQuery.contains("butun dunya")){
-                runDiscovery("*","world_v10","Dünya TV",countrySearch,download,"Dünya katalog araması");return;
-            }
-            if(query.isEmpty() || query.length()>300){result.setText("Geçerli bir ülke adı yazın.");return;}
-            countrySearch.setEnabled(false);download.setEnabled(false);
-            result.setText("Ülke belirleniyor...");
-            new Thread(()->{
-                String normal=findCountry(query), chosen=normal;
-                String mode="Normal arama";
-                try {
-                    String ai=askCountry(query);
-                    if(normal.isEmpty() || normal.equals(ai)){chosen=ai;mode="AI destekli arama";}
-                }catch(Exception ignored){}
-                final String code=chosen, label=mode;
-                runOnUiThread(()->{
-                    if(isDestroyed()||isFinishing())return;
-                    if(code.isEmpty()){result.setText("Geçerli bir ülke adı yazın.");countrySearch.setEnabled(true);download.setEnabled(true);return;}
-                    runDiscovery(code,"country_"+code,"Ülke: "+new Locale("",code).getDisplayCountry(new Locale("tr","TR")),countrySearch,download,label);
-                });
-            }).start();
-            });
+            dispatchCommonAi(query,countrySearch,download);
         });
 
         download.setOnClickListener(v -> {
@@ -1607,6 +1585,7 @@ public class MainActivity extends Activity {
         private static final String B="(?<![a-z0-9])", E="(?![a-z0-9])";
         private static final Set<String> CODES=new HashSet<>(Arrays.asList(Locale.getISOCountries()));
         private static final Set<String> SAFE=words("haber belgesel eğitim yerel ulusal");
+        private static final Set<String> DIRECTORY=words("haber belgesel eğitim yerel ulusal film dizi çocuk spor müzik genel eğlence kültür bilim");
         private static final Set<String> NEUTRAL=words("simdi bana lutfen bul ara goster listele getir ve ile tv televizyon kanal kanallar kanallari kanallarini yayin yayinlari yayinlarini kategori kategoriler kategorileri tum butun hepsi all kayitli izinli onayli mevcut kayitlari kayitlar kayit nin nun in un daki deki ulkeye ulkelere gore olarak en az uzeri olanlari olan minimum cozunurluk kalite kalitesinde olculen dogrulanmis");
         private static final Map<String,String[]> STEMS=new LinkedHashMap<>();
         private static final Map<String,String[]> REGIONS=new LinkedHashMap<>();
@@ -1629,14 +1608,19 @@ public class MainActivity extends Activity {
             STEMS.put("çocuk",new String[]{"cocuk","kids","children"});
             STEMS.put("spor",new String[]{"spor","sport","sports"});
             STEMS.put("haber",new String[]{"haber","news"});
-            // Scope of the existing reviewed candidate table, not all countries.
-            REGIONS.put("kuzey amerika",new String[]{"Kuzey Amerika","US","CA","MX"});
-            REGIONS.put("guney amerika",new String[]{"Güney Amerika"});
-            REGIONS.put("avrupa",new String[]{"Avrupa","DE","FR","GB","AT","RO"});
-            REGIONS.put("asya",new String[]{"Asya","JP","KR"});
-            REGIONS.put("afrika",new String[]{"Afrika"});
-            REGIONS.put("okyanusya",new String[]{"Okyanusya","AU"});
-            REGIONS.put("antarktika",new String[]{"Antarktika"});
+            STEMS.put("müzik",new String[]{"muzik","music"});
+            STEMS.put("genel",new String[]{"genel","general"});
+            STEMS.put("eğlence",new String[]{"eglence","entertainment"});
+            STEMS.put("kültür",new String[]{"kultur","culture"});
+            STEMS.put("bilim",new String[]{"bilim","science"});
+            // Directory geography; transcontinental countries can be included in both scopes.
+            REGIONS.put("kuzey amerika",new String[]{"Kuzey Amerika","US","CA","MX","AG","AI","AW","BB","BL","BM","BQ","BS","BZ","CR","CU","CW","DM","DO","GD","GL","GP","GT","HN","HT","JM","KN","KY","LC","MF","MQ","MS","NI","PA","PM","PR","SV","SX","TC","TT","VC","VG","VI"});
+            REGIONS.put("guney amerika",new String[]{"Güney Amerika","AR","BO","BR","CL","CO","EC","FK","GF","GY","PE","PY","SR","UY","VE"});
+            REGIONS.put("avrupa",("Avrupa AD AL AM AT AX AZ BA BE BG BY CH CY CZ DE DK EE ES FI FO FR GB GE GG GI GR HR HU IE IM IS IT JE KZ LI LT LU LV MC MD ME MK MT NL NO PL PT RO RS RU SE SI SJ SK SM TR UA VA").split(" "));
+            REGIONS.put("asya",("Asya AE AF AM AZ BD BH BN BT CN CY GE HK ID IL IN IQ IR JO JP KG KH KP KR KW KZ LA LB LK MM MN MO MV MY NP OM PH PK PS QA RU SA SG SY TH TJ TL TM TR TW UZ VN YE").split(" "));
+            REGIONS.put("afrika",("Afrika AO BF BI BJ BW CD CF CG CI CM CV DJ DZ EG EH ER ET GA GH GM GN GQ GW KE KM LR LS LY MA MG ML MR MU MW MZ NA NE NG RE RW SC SD SH SL SN SO SS ST SZ TD TG TN TZ UG YT ZA ZM ZW").split(" "));
+            REGIONS.put("okyanusya",("Okyanusya AS AU CK FJ FM GU KI MH MP NC NF NR NU NZ PF PG PN PW SB TK TO TV UM VU WF WS").split(" "));
+            REGIONS.put("antarktika",("Antarktika AQ BV GS HM TF").split(" "));
             for(String code:Locale.getISOCountries()){
                 Locale locale=new Locale("",code);
                 for(String name:new String[]{countryName(code),locale.getDisplayCountry(TR),locale.getDisplayCountry(Locale.ENGLISH)}) {
@@ -1700,14 +1684,20 @@ public class MainActivity extends Activity {
             String s=norm(command);
             return blocked(command)||has(MARKED,s)||countries(command).size()>1||!regions(s).isEmpty()||!quality(command).isEmpty()||!categories(s).isEmpty()||has(ALL,s);
         }
+        private static boolean isStoredReview(String command){
+            String n=norm(command);
+            return has(MARKED,n)||!quality(command).isEmpty();
+        }
         final Set<String> countries,groups;final String scope;final Integer minHeight;
         CommonAiCommand(Set<String> c,Set<String> g,String s,Integer h){countries=c;groups=g;scope=s;minHeight=h;}
-        static CommonAiCommand parse(String command){
+        static CommonAiCommand parse(String command){return parse(command,false);}
+        static CommonAiCommand parse(String command,boolean directory){
             if(blocked(command))throw new IllegalArgumentException("Bu komut desteklenen kayıt incelemesi kapsamında değil.");
             String rest=norm(command);List<String> regions=regions(rest);
             for(String region:regions)rest=remove(regionPattern(region),rest);
             Set<String> cc=countries(regions.isEmpty()?command:rest);
-            boolean global=has(GLOBAL,norm(command));
+            boolean bareWorld=norm(command).trim().equals("dunya");
+            boolean global=bareWorld||has(GLOBAL,norm(command));
             if((global&&(!regions.isEmpty()||!cc.isEmpty()))||(!regions.isEmpty()&&!cc.isEmpty()))
                 throw new IllegalArgumentException("Dünya geneli, kıta veya ülke listesinden yalnızca bir kapsam seçin.");
             if(!global&&regions.isEmpty()&&cc.isEmpty())throw new IllegalArgumentException("Ülke, kıta veya tüm dünya belirtin.");
@@ -1715,13 +1705,14 @@ public class MainActivity extends Activity {
             if(global){selected=null;labels.add("Dünya geneli");}
             else if(!regions.isEmpty())for(String r:regions){String[] a=REGIONS.get(r);labels.add(a[0]);for(int i=1;i<a.length;i++)selected.add(a[i]);}
             else {selected.addAll(cc);for(String c:new TreeSet<>(cc))labels.add(countryName(c));}
-            rest=remove(GLOBAL,rest);
+            rest=bareWorld?"":remove(GLOBAL,rest);
             for(Alias a:ALIASES)if(cc.contains(a.code))rest=remove(a.p,rest);
             for(String c:cc)rest=remove(pattern(c.toLowerCase(Locale.ROOT)),rest);
             boolean all=has(ALL,rest);rest=remove(ALL,rest);
             Set<String> requested=categories(remove(pattern("tum|butun|hepsi|all"),rest));
-            if(!SAFE.containsAll(requested))throw new IllegalArgumentException("Kayıt incelemesi için haber, belgesel, eğitim, yerel veya ulusal kategorilerini seçin.");
-            Set<String> groups=all||requested.isEmpty()?new LinkedHashSet<>(SAFE):requested;
+            Set<String> supported=directory?DIRECTORY:SAFE;
+            if(!supported.containsAll(requested))throw new IllegalArgumentException("Bu kategori seçilen kayıt inceleme kipinde desteklenmiyor.");
+            Set<String> groups=all||requested.isEmpty()?new LinkedHashSet<>(supported):requested;
             Set<Integer> quality=quality(command);
             if(quality.size()>1)throw new IllegalArgumentException("Bir minimum görüntü kalitesi belirtin.");
             for(int i:new int[]{1,0,2})rest=remove(QUALITY[i],rest);
@@ -1759,37 +1750,162 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void dispatchCommonAi(String command,Button countrySearch,Button download,Runnable legacy){
+    // FINAL 186: channel directory metadata only. Never read stream catalogs,
+    // publisher playback pages, or playlist addresses and never add playable channels.
+    private static final class AiDirectoryEntry {
+        final String name,country; final Set<String> groups;
+        AiDirectoryEntry(String n,String c,Set<String> g){name=n;country=c;groups=g;}
+    }
+    private static final class AiDirectoryResult {
+        final List<AiDirectoryEntry> items;
+        final Map<String,Integer> categoryCounts=new TreeMap<>();
+        final Set<String> countries=new HashSet<>();
+        final int sourceSize,excluded,duplicates;
+        AiDirectoryResult(List<AiDirectoryEntry> i,int s,int e,int d){
+            items=i;sourceSize=s;excluded=e;duplicates=d;
+            for(AiDirectoryEntry row:i){countries.add(row.country);for(String g:row.groups)categoryCounts.put(g,categoryCounts.containsKey(g)?categoryCounts.get(g)+1:1);}
+        }
+    }
+    private static final java.util.regex.Pattern DIRECTORY_BLOCKED=java.util.regex.Pattern.compile(
+        "(?<![a-z0-9])(?:adult[a-z]*|xxx|porn[a-z]*|nsfw|18plus|18\\+|erotik[a-z]*|yetiskin[a-z]*|casino[a-z]*|gambling[a-z]*|betting[a-z]*|bahis[a-z]*|tobacco|vape|alcohol)(?![a-z0-9])");
+    private static String aiDirectoryCategory(String text){
+        String s=CommonAiCommand.norm(text.trim());
+        switch(s){
+            case "local":case "regional":case "yerel":return "yerel";
+            case "national":case "ulusal":return "ulusal";
+            case "news":case "haber":return "haber";
+            case "documentary":case "documentaries":case "belgesel":return "belgesel";
+            case "education":case "educational":case "egitim":return "eğitim";
+            case "movies":case "movie":case "film":case "sinema":return "film";
+            case "series":case "dizi":return "dizi";
+            case "kids":case "children":case "cocuk":return "çocuk";
+            case "sports":case "sport":case "spor":return "spor";
+            case "music":case "muzik":return "müzik";
+            case "general":case "genel":return "genel";
+            case "entertainment":case "eglence":return "eğlence";
+            case "culture":case "kultur":return "kültür";
+            case "science":case "bilim":return "bilim";
+            default:return null;
+        }
+    }
+    private static AiDirectoryEntry aiDirectoryRow(JSONObject row,CommonAiCommand plan){
+        if(row==null||!Boolean.FALSE.equals(row.opt("is_nsfw"))||!row.isNull("closed"))return null;
+        if(!(row.opt("name") instanceof String)||!(row.opt("country") instanceof String))return null;
+        String name=row.optString("name").trim(),cc=row.optString("country").trim().toUpperCase(Locale.ROOT);
+        if(!CommonAiCommand.CODES.contains(cc)||name.isEmpty()||name.length()>160||
+            name.matches("(?s).*\\p{Cntrl}.*")||name.contains("://")||name.contains("@")||
+            DIRECTORY_BLOCKED.matcher(CommonAiCommand.norm(name)).find())return null;
+        JSONArray tags=row.optJSONArray("categories");
+        if(tags==null||tags.length()==0||tags.length()>30)return null;
+        Set<String> groups=new TreeSet<>();
+        // All categories must be recognizable directory categories; unknown or
+        // disallowed categories never yield an individual displayed record.
+        for(int j=0;j<tags.length();j++){
+            Object tag=tags.opt(j);if(!(tag instanceof String))return null;
+            String category=aiDirectoryCategory((String)tag);if(category==null)return null;
+            groups.add(category);
+        }
+        if(plan.countries!=null&&!plan.countries.contains(cc))return null;
+        if(Collections.disjoint(groups,plan.groups))return null;
+        return new AiDirectoryEntry(name,cc,groups);
+    }
+    private static AiDirectoryResult aiDirectorySelect(JSONArray rows,CommonAiCommand plan){
+        Map<String,AiDirectoryEntry> unique=new LinkedHashMap<>();int skipped=0,duplicates=0;
+        for(int i=0;i<rows.length();i++){
+            AiDirectoryEntry row=aiDirectoryRow(rows.optJSONObject(i),plan);
+            if(row==null){skipped++;continue;}
+            String key=row.country+"|"+CommonAiCommand.norm(row.name).replaceAll("\\s+"," ").trim();
+            AiDirectoryEntry prior=unique.get(key);
+            if(prior==null)unique.put(key,row);
+            else {duplicates++;prior.groups.addAll(row.groups);}
+        }
+        List<AiDirectoryEntry> entries=new ArrayList<>(unique.values());
+        Collections.sort(entries,(a,b)->{int c=a.country.compareTo(b.country);return c==0?a.name.compareToIgnoreCase(b.name):c;});
+        return new AiDirectoryResult(entries,rows.length(),skipped,duplicates);
+    }
+    private JSONArray aiDirectoryCache;
+    private long aiDirectoryCacheAt;
+    private JSONArray aiDirectoryMetadata()throws Exception{
+        long now=android.os.SystemClock.elapsedRealtime();
+        if(aiDirectoryCache!=null&&now-aiDirectoryCacheAt<300000)return aiDirectoryCache;
+        JSONArray rows=catalog("channels"); // Existing channel metadata endpoint, NOT streams.
+        aiDirectoryCache=rows;aiDirectoryCacheAt=android.os.SystemClock.elapsedRealtime();return rows;
+    }
+    private void showAiDirectory(CommonAiCommand plan,AiDirectoryResult data,double seconds){
+        if(isFinishing()||isDestroyed())return;
+        LinearLayout body=new LinearLayout(this);body.setOrientation(LinearLayout.VERTICAL);body.setPadding(dp(16),dp(8),dp(16),dp(8));
+        TextView summary=new TextView(this);
+        StringBuilder text=new StringBuilder("Kapsam: ").append(plan.scope).append("\nBenzersiz kanal adı: ").append(data.items.size())
+            .append(" | Ülke: ").append(data.countries.size()).append("\nKatalog: ").append(data.sourceSize)
+            .append(" | Tekrar: ").append(data.duplicates).append(" | Eşleşmeyen/elenen: ").append(data.excluded)
+            .append("\nSüre: ").append(String.format(Locale.ROOT,"%.2f",seconds)).append(" sn")
+            .append("\nKaynak: mevcut kanal meta veri kataloğu. Yayın izni, yaş uygunluğu ve oynatma doğrulanmış değildir. Yayın adresleri yoktur; kanal kayıtları değişmez.");
+        summary.setText(text.toString());body.addView(summary);
+        TextView pageLabel=new TextView(this);body.addView(pageLabel);
+        ListView rows=new ListView(this);body.addView(rows,new LinearLayout.LayoutParams(-1,dp(250)));
+        LinearLayout nav=new LinearLayout(this);nav.setOrientation(LinearLayout.HORIZONTAL);
+        Button previous=new Button(this),next=new Button(this);previous.setText("ÖNCEKİ");next.setText("SONRAKİ");
+        nav.addView(previous,new LinearLayout.LayoutParams(0,-2,1));nav.addView(next,new LinearLayout.LayoutParams(0,-2,1));body.addView(nav);
+        final int pageSize=100;final int[] page={0};
+        final int pages=Math.max(1,(data.items.size()+pageSize-1)/pageSize);
+        Runnable render=()->{
+            int from=page[0]*pageSize,to=Math.min(from+pageSize,data.items.size());
+            List<String> labels=new ArrayList<>();
+            for(int i=from;i<to;i++){
+                AiDirectoryEntry row=data.items.get(i);
+                labels.add((i+1)+". "+CommonAiCommand.countryName(row.country)+" • "+row.name+"\n"+CommonAiCommand.join(row.groups));
+            }
+            if(labels.isEmpty())labels.add("Uygun eşleşme bulunamadı.");
+            rows.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_list_item_1,labels));
+            pageLabel.setText("Sayfa "+(page[0]+1)+"/"+pages+" • "+(data.items.isEmpty()?0:from+1)+"–"+to+" / "+data.items.size());
+            previous.setEnabled(page[0]>0);next.setEnabled(page[0]+1<pages);
+            rows.setSelection(0);
+        };
+        previous.setOnClickListener(v->{if(page[0]>0){page[0]--;render.run();}});
+        next.setOnClickListener(v->{if(page[0]+1<pages){page[0]++;render.run();}});
+        render.run();
+        new android.app.AlertDialog.Builder(this).setTitle("AI • Kanal adları kataloğu").setView(body)
+            .setNeutralButton("Kategori özeti",(d,w)->{
+                StringBuilder report=new StringBuilder("Benzersiz kanal adı: ").append(data.items.size()).append("\nBir kanal birden fazla kategori içerebilir.\n");
+                for(Map.Entry<String,Integer> cat:data.categoryCounts.entrySet())report.append("\n").append(cat.getKey()).append(": ").append(cat.getValue());
+                new android.app.AlertDialog.Builder(this).setTitle("Kategori özeti").setMessage(report.toString())
+                    .setPositiveButton("Listeye dön",(d2,w2)->showAiDirectory(plan,data,seconds)).show();
+            }).setPositiveButton("Tamam",null).show();
+    }
+
+    private void dispatchCommonAi(String command,Button countrySearch,Button download){
         if(command.isEmpty()||command.length()>500){result.setText("Geçerli bir ülke veya AI komutu yazın.");return;}
-        // As with the existing country browser, published folder maps are immutable.
         final LinkedHashMap<String,LinkedHashMap<String,String>> snapshot=new LinkedHashMap<>(saved);
         final boolean readable=storageOK;
         countrySearch.setEnabled(false);download.setEnabled(false);
         new Thread(()->{
             long started=android.os.SystemClock.elapsedRealtime();
-            boolean local=true;
-            String message;
-            String title="Hızlı AI • Kayıt incelemesi";
+            boolean local=CommonAiCommand.isStoredReview(command);
+            CommonAiCommand parsed=null;AiDirectoryResult directory=null;
+            String message=null,title="Hızlı AI • Kayıt incelemesi";
             try{
-                local=CommonAiCommand.needsReview(command);
-                if(!local)message=null;
-                else {
-                    CommonAiCommand plan=CommonAiCommand.parse(command);
+                parsed=CommonAiCommand.parse(command,!local);
+                if(local){
                     if(!readable)throw new IllegalStateException();
-                    message=plan.report(worldTvApprovedSources(),snapshot.values())+"\nSüre: "+String.format(Locale.ROOT,"%.2f",(android.os.SystemClock.elapsedRealtime()-started)/1000.0)+" sn";
+                    message=parsed.report(worldTvApprovedSources(),snapshot.values())+"\nSüre: "+String.format(Locale.ROOT,"%.2f",(android.os.SystemClock.elapsedRealtime()-started)/1000.0)+" sn";
+                }else{
+                    runOnUiThread(()->{if(!isFinishing()&&!isDestroyed())result.setText("Kanal adları kataloğu inceleniyor...");});
+                    directory=aiDirectorySelect(aiDirectoryMetadata(),parsed);
                 }
-            }catch(IllegalArgumentException e){local=true;title="Komut kontrolü";message=e.getMessage();}
-            catch(Exception e){local=true;message="Kayıtlar okunamadı. Hiçbir değişiklik yapılmadı.";}
-            final String msg=message,heading=title;final boolean showLocal=local;
+            }catch(IllegalArgumentException e){title="Komut kontrolü";message=e.getMessage();}
+            catch(Exception e){title="Katalog / kayıt incelemesi";message=local?"Kayıtlar okunamadı. Hiçbir değişiklik yapılmadı.":"Kanal meta veri kataloğu okunamadı. İnternet bağlantısını kontrol edip yeniden deneyin. Kanal kayıtları değişmedi.";}
+            final CommonAiCommand plan=parsed;final AiDirectoryResult found=directory;
+            final String msg=message,heading=title;final double elapsed=(android.os.SystemClock.elapsedRealtime()-started)/1000.0;
             runOnUiThread(()->{
                 if(isDestroyed()||isFinishing())return;
                 countrySearch.setEnabled(true);download.setEnabled(true);
-                if(!showLocal){legacy.run();return;}
+                if(found!=null){result.setText("Katalog incelemesi: "+found.items.size()+" benzersiz kanal adı • Yalnızca meta veri");showAiDirectory(plan,found,elapsed);return;}
+                if(!local)result.setText("Katalog incelemesi tamamlanamadı.");
                 String shown=msg;
                 if("Hızlı AI • Kayıt incelemesi".equals(heading)&&!sameFolderSnapshot(snapshot))shown="Kayıt listesi işlem sırasında değişti. Komutu tekrar çalıştırın.";
                 new android.app.AlertDialog.Builder(this).setTitle(heading).setMessage(shown).setPositiveButton("Tamam",null).show();
             });
-        }).start();
+        },"DilekciAiDirectory").start();
     }
 
     private String findCountry(String query){
