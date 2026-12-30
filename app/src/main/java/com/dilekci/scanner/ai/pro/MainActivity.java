@@ -121,6 +121,22 @@ public class MainActivity extends Activity {
         sources.put("https://oe24.mdn.ors.at/live/eds/oe24tv_hd/hls_nodrm/oe24tv_hd-nodrm.m3u8", new String[]{"oe24 TV","AT","haber"});
         sources.put("https://ms01.w24.at/W24/smil:liveevent.smil/playlist.m3u8", new String[]{"W24","AT","yerel"});
         sources.put("https://streaming14.huberwebmedia.at/LiveApp/streams/livestream.m3u8", new String[]{"Tirol TV","AT","yerel"});
+        // DLTV public distance-learning broadcasts: https://dltv.ac.th/streaming
+        sources.put("https://cdn-live.dltv.ac.th/dltv01.m3u8", new String[]{"DLTV 1","TH","eğitim"});
+        sources.put("https://cdn-live.dltv.ac.th/dltv02.m3u8", new String[]{"DLTV 2","TH","eğitim"});
+        sources.put("https://cdn-live.dltv.ac.th/dltv03.m3u8", new String[]{"DLTV 3","TH","eğitim"});
+        sources.put("https://cdn-live.dltv.ac.th/dltv04.m3u8", new String[]{"DLTV 4","TH","eğitim"});
+        sources.put("https://cdn-live.dltv.ac.th/dltv05.m3u8", new String[]{"DLTV 5","TH","eğitim"});
+        sources.put("https://cdn-live.dltv.ac.th/dltv06.m3u8", new String[]{"DLTV 6","TH","eğitim"});
+        sources.put("https://cdn-live.dltv.ac.th/dltv07.m3u8", new String[]{"DLTV 7","TH","eğitim"});
+        sources.put("https://cdn-live.dltv.ac.th/dltv08.m3u8", new String[]{"DLTV 8","TH","eğitim"});
+        sources.put("https://cdn-live.dltv.ac.th/dltv09.m3u8", new String[]{"DLTV 9","TH","eğitim"});
+        sources.put("https://cdn-live.dltv.ac.th/dltv10.m3u8", new String[]{"DLTV 10","TH","eğitim"});
+        sources.put("https://cdn-live.dltv.ac.th/dltv11.m3u8", new String[]{"DLTV 11","TH","eğitim"});
+        sources.put("https://cdn-live.dltv.ac.th/dltv12.m3u8", new String[]{"DLTV 12","TH","eğitim"});
+        sources.put("https://cdn-live.dltv.ac.th/dltv13.m3u8", new String[]{"DLTV 13","TH","eğitim"});
+        sources.put("https://cdn-live.dltv.ac.th/dltv14.m3u8", new String[]{"DLTV 14","TH","eğitim"});
+        sources.put("https://cdn-live.dltv.ac.th/dltv15.m3u8", new String[]{"DLTV 15","TH","eğitim"});
         // Publisher documents direct IPTV playback: https://tv.vectorstudios.uk/about.html
         sources.put("https://stream.vectorstudios.uk/stream/channels/ed2cdf9d-a6e6-4750-bf47-14151e113333.m3u8?mode=hls", new String[]{"VectorText","GB","haber"});
         return sources;
