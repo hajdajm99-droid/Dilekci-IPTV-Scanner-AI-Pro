@@ -144,6 +144,17 @@ public class MainActivity extends Activity {
         sources.put("https://directes-tv-int.3catdirectes.cat/live-content/esport3-hls/master.m3u8", new String[]{"Esport3","ES","spor"});
         // Publisher documents direct IPTV playback: https://tv.vectorstudios.uk/about.html
         sources.put("https://stream.vectorstudios.uk/stream/channels/ed2cdf9d-a6e6-4750-bf47-14151e113333.m3u8?mode=hls", new String[]{"VectorText","GB","haber"});
+        // Existing FINAL 153 World TV publisher-documented public affairs candidates.
+        sources.put("https://pspcr-ott-live.ssl.cdn.cra.cz/channels/ps-stream1/playlist/cze.m3u8", new String[]{"Çekya Parlamentosu 1 - Genel Kurul","CZ","haber"});
+        sources.put("https://pspcr-ott-live.ssl.cdn.cra.cz/channels/ps-stream2/playlist/cze.m3u8", new String[]{"Çekya Parlamentosu 2 - Basın Toplantısı","CZ","haber"});
+        sources.put("https://pspcr-ott-live.ssl.cdn.cra.cz/channels/ps-stream3/playlist/cze.m3u8", new String[]{"Çekya Parlamentosu 3 - Komisyon / Seminer","CZ","haber"});
+        sources.put("https://pspcr-ott-live.ssl.cdn.cra.cz/channels/ps-stream4/playlist/cze.m3u8", new String[]{"Çekya Parlamentosu 4 - Komisyon / Seminer","CZ","haber"});
+        sources.put("https://pspcr-ott-live.ssl.cdn.cra.cz/channels/ps-stream5/playlist/cze.m3u8", new String[]{"Çekya Parlamentosu 5 - Komisyon / Seminer","CZ","haber"});
+        // FINAL 189: exact publisher-documented World TV candidates.
+        sources.put("https://h056.video-stream-hosting.de/medienasa-live/_definst_/rbw_high/playlist.m3u8", new String[]{"RBW Regionalfernsehen","DE","yerel"});
+        sources.put("https://h056.video-stream-hosting.de/medienasa-live/_definst_/ran1_high/playlist.m3u8", new String[]{"RAN1 Regionalfernsehen","DE","yerel"});
+        sources.put("https://erz.maximbroadcast.net/iptv/channel/1.m3u8?mode=segmenter", new String[]{"ERZ TV","MX","çocuk"});
+        sources.put("https://erz.maximbroadcast.net/iptv/channel/2.m3u8", new String[]{"EkusTV Junior","MX","çocuk"});
         return sources;
     }
 
