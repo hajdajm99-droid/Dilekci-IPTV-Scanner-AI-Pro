@@ -54,10 +54,13 @@ public class ScanService extends Service {
         if(remote!=null)try{remote.send(Message.obtain(null,PlayerService.STOP));}catch(Exception ignored){}
         disconnect();
     }
-    private void cancelOldQueue(){
+    private void cancelOldQueue(int requestId){
+        // A delayed cancel must never cancel a subsequently requested new scan.
+        if(destroyed)return;
         try{
             synchronized(QUEUE_LOCK){
-                if(queueBuilders>0){handler.postDelayed(this::cancelOldQueue,500);return;}
+                if(requestId!=handledStartId||requestId!=latestRequestedStartId)return;
+                if(queueBuilders>0){handler.postDelayed(()->cancelOldQueue(requestId),500);return;}
                 resetPlayback();
                 if(store==null)store=new ScanStore(this);
                 holdOtherBatches(null);
@@ -90,6 +93,7 @@ public class ScanService extends Service {
     private HandlerThread worker;
     private Handler handler, commands;
     private int handledStartId;
+    private int latestRequestedStartId; // Access under QUEUE_LOCK.
     private volatile boolean destroyed;
     private Messenger remote;
     private ServiceConnection connection;
@@ -227,16 +231,20 @@ public class ScanService extends Service {
     private final Map<String,String> bestUrl=new HashMap<>();
     private final Map<String,Long> bestQuality=new HashMap<>();
     private int strictPassed, duplicates, systemDeferred, legacyPassed, unverified, otherResults;
-    // Same channel identity rules; compile patterns once instead of once per result.
+    // Compile channel identity patterns once instead of once per result.
     private static final java.util.regex.Pattern CHANNEL_SPACE=java.util.regex.Pattern.compile("\\s+");
     private static final java.util.regex.Pattern CHANNEL_QUALITY=java.util.regex.Pattern.compile("(?:[ _-]+(?:uhd|fhd|hd|sd|4k|2160p|1080p|720p|480p))+$");
-    private String channelKey(String name,String url){
+    private String channelKey(String name,String url,String country){
         String key=CHANNEL_SPACE.matcher(name.toLowerCase(Locale.ROOT).trim()).replaceAll(" ");
         key=CHANNEL_QUALITY.matcher(key).replaceAll("").trim();
-        return key.isEmpty()||key.equals("kanal") ? "url:"+url : "name:"+key;
+        if(key.isEmpty()||key.equals("kanal"))return "url:"+url;
+        // Distinct explicitly recorded countries are distinct channel identities.
+        // Preserve the former name grouping when no country metadata exists.
+        String scope=country==null?"":country.trim().toUpperCase(Locale.ROOT);
+        return scope.isEmpty()?"name:"+key:"country:"+scope.length()+":"+scope+":"+key;
     }
     private int total;
-    private String currentUrl, currentName;
+    private String currentUrl, currentName, currentCountry;
     private int index, token, playbackErrors, lowQuality, stalled, timedOut, saveErrors;
     private String counters(){
         return " | Sıkı test (ham): "+strictPassed+" | Benzersiz başarılı: "+passed.size()
@@ -275,13 +283,14 @@ public class ScanService extends Service {
         final String action=intent==null?STOP:intent.getAction();
         if(!START.equals(action)&&!STOP.equals(action)&&!CANCEL.equals(action))return START_NOT_STICKY;
         synchronized(QUEUE_LOCK){
+            latestRequestedStartId=id;
             if(START.equals(action))startForeground(71,notification());
             // Serialize commands separately from playback callbacks. end() must not erase a newer START.
             commands.post(()->{
                 if(destroyed)return;
                 handledStartId=id;
                 if(STOP.equals(action)){end("Tarama durduruldu."+counters());return;}
-                if(CANCEL.equals(action)){cancelOldQueue();return;}
+                if(CANCEL.equals(action)){cancelOldQueue(id);return;}
                 if(running&&store!=null){
                     try{
                         if(pendingFresh()!=null){
@@ -301,7 +310,7 @@ public class ScanService extends Service {
         if(destroyed||!running)return;
         diagnosticStartedAt=diagnosticPhaseAt=0;diagnosticPhase=diagnosticPrevious=diagnosticLastActivePhase="";
         token++;disconnect();inFlight=false;recoveries=connectionFailures=consecutiveErrors=0;checkingRecovery=false;lastDetail=lastSaveError="";
-        closeStore();passed.clear();bestUrl.clear();bestQuality.clear();retryCount=dirtyCount=systemRetries=0;currentUrl=currentName=null;dirty=false;lastSavedAt=SystemClock.elapsedRealtime();nextExportAttemptAt=0;exportFailureStreak=0;index=0;strictPassed=duplicates=systemDeferred=legacyPassed=unverified=otherResults=0;playbackErrors=lowQuality=stalled=timedOut=saveErrors=0;exportUri=null;exportPublished=false;exportRecreated=false;mergedFinalOnly=false;exportName="DILEKCI_BASARILI_SIKI_"+System.currentTimeMillis()+".m3u";
+        closeStore();passed.clear();bestUrl.clear();bestQuality.clear();retryCount=dirtyCount=systemRetries=0;currentUrl=currentName=currentCountry=null;dirty=false;lastSavedAt=SystemClock.elapsedRealtime();nextExportAttemptAt=0;exportFailureStreak=0;index=total=0;strictPassed=duplicates=systemDeferred=legacyPassed=unverified=otherResults=0;playbackErrors=lowQuality=stalled=timedOut=saveErrors=0;exportUri=null;exportPublished=false;exportRecreated=false;mergedFinalOnly=false;exportName="DILEKCI_BASARILI_SIKI_"+System.currentTimeMillis()+".m3u";
         try {
             store=new ScanStore(this);
             synchronized(QUEUE_LOCK){
@@ -335,7 +344,7 @@ public class ScanService extends Service {
                 }
             }
             try(Cursor c=store.results()){
-                while(c.moveToNext()) recordResult(c.getString(3),c.getInt(4),c.getInt(5),c.getString(1),c.getString(2));
+                while(c.moveToNext()) recordResult(c.getString(3),c.getInt(4),c.getInt(5),c.getString(1),c.getString(2),c.getString(c.getColumnIndexOrThrow("country")));
             }
             if(!passed.isEmpty()){dirty=true;dirtyCount=passed.size();}
             if(index>=total){completeJob();return;}
@@ -351,7 +360,7 @@ public class ScanService extends Service {
         if(currentUrl!=null){playCurrent();return;}
         try(Cursor c=store.nextChannel()){
             if(!c.moveToFirst()){end("Bekleyen kanal bulunamadı."+counters());return;}
-            currentId=c.getLong(0);currentUrl=c.getString(1);currentName=c.getString(2);
+            currentId=c.getLong(0);currentUrl=c.getString(1);currentName=c.getString(2);currentCountry=c.getString(c.getColumnIndexOrThrow("country"));
         }catch(Exception e){end("SQLite okuma hatası."+counters());return;}
         retryCount=systemRetries=0;playCurrent();
     }
@@ -380,19 +389,19 @@ public class ScanService extends Service {
             if(!diagnosticPrevious.isEmpty())savedDetail+=" | "+diagnosticPrevious;
         }
         try{store.complete(currentId,result,width,height,savedDetail);}catch(Exception e){end("SQLite kayıt hatası; kanal beklemede."+counters());return;}
-        recordResult(result,width,height,currentUrl,currentName);
+        recordResult(result,width,height,currentUrl,currentName,currentCountry);
         maybeFlushResults();
-        currentUrl=null;currentName=null;index++;
+        currentUrl=null;currentName=null;currentCountry=null;index++;
         if(consecutiveErrors>=3){consecutiveErrors=0;recoveries++;disconnect();handler.postDelayed(this::connect,1500);return;}
         handler.postDelayed(this::next,2500);
     }
-    private void recordResult(String result,int width,int height,String u,String name){
+    private void recordResult(String result,int width,int height,String u,String name,String country){
         if("system_deferred".equals(result)){systemDeferred++;return;}
         if("ok".equals(result)&&height>=720){legacyPassed++;return;}
         if("unverified".equals(result)||("strict_ok".equals(result)&&(height<720||width<=0))){unverified++;return;}
         if("strict_ok".equals(result)&&height>=720&&width>0){
             strictPassed++;
-            String key=channelKey(name,u);long quality=(long)height*100000L+width;
+            String key=channelKey(name,u,country);long quality=(long)height*100000L+width;
             String previous=bestUrl.get(key);
             if(previous!=null)duplicates++;
             if(previous==null||quality>bestQuality.get(key)){
@@ -569,10 +578,10 @@ public class ScanService extends Service {
     private void end(String s){end(s,true);}
     private void end(String s,boolean flushOnExit){
         running=false;token++;inFlight=false;handler.removeCallbacksAndMessages(null);
-        if(flushOnExit)flushResults(true);
+        if(flushOnExit&&store!=null)flushResults(true);
         if(dirty&&(!mergedFinalOnly||index>=total))s+=" | Son kayıt başarısız: "+lastSaveError;
         if(remote!=null)try{remote.send(Message.obtain(null,PlayerService.STOP));}catch(Exception ignored){}
-        disconnect();closeStore();passed.clear();bestUrl.clear();bestQuality.clear();currentUrl=null;currentName=null;status=s;
+        disconnect();closeStore();passed.clear();bestUrl.clear();bestQuality.clear();currentUrl=null;currentName=null;currentCountry=null;status=s;
         synchronized(QUEUE_LOCK){
             // A later START may already be queued; never stop it or discard its command.
             if(stopSelfResult(handledStartId))stopForeground(true);
