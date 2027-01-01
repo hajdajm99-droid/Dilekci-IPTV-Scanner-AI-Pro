@@ -764,7 +764,7 @@ public class MainActivity extends Activity {
             Map<String,String> entries=saved.get(id);
             if(entries==null)continue;
             count+=entries.size();lists++;
-            if(!id.startsWith(WORLD_TV_FOLDER_PREFIX)&&!id.startsWith(BULK_WORLD_PREFIX))transferredOnly=false;
+            if(!id.startsWith(WORLD_TV_FOLDER_PREFIX)&&!id.startsWith(BULK_WORLD_PREFIX)&&!id.startsWith(AI_REVIEWED_M3U_PREFIX))transferredOnly=false;
             if(lists<=5)labels.append("\n• ").append(id).append(" (").append(entries.size()).append(")");
         }
         if(lists>5)labels.append("\n+ ").append(lists-5).append(" liste");
@@ -1500,7 +1500,8 @@ public class MainActivity extends Activity {
             "PocketPal ayarları ve bağlantı testi",
             "AI ayarlarını yedekle / geri yükle",
             "Katalog envanteri",
-            "Ortak yayıncı kaynak dizini (bilgi)"
+            "Ortak yayıncı kaynak dizini (bilgi)",
+            "M3U adayları • ülke / dünya geneli"
         };
         new android.app.AlertDialog.Builder(this).setTitle("AI MERKEZİ")
             .setItems(items,(d,w)->{
@@ -1512,8 +1513,92 @@ public class MainActivity extends Activity {
                         .setTitle("Katalog envanteri").setMessage(extraCatalogInventory())
                         .setPositiveButton("Tamam",null).show();break;
                     case 4: showPublisherDirectory();break;
+                    case 5: showReviewedM3uSearch(countrySearch,download);break;
                 }
             }).setNegativeButton("Kapat",null).show();
+    }
+
+    // FINAL 191: exact reviewed source registry only. The command never produces URLs.
+    // The existing quality service remains the only playback qualification step.
+    private static final String AI_REVIEWED_M3U_PREFIX="AI M3U adayları • ";
+    private static LinkedHashMap<String,String> reviewedM3uCandidates(CommonAiCommand plan)throws JSONException{
+        LinkedHashMap<String,String> candidates=new LinkedHashMap<>();
+        Map<String,String[]> registry=worldTvApprovedSources();
+        ArrayList<String> urls=new ArrayList<>(registry.keySet());
+        Collections.sort(urls);
+        for(String url:urls){
+            String[] meta=registry.get(url);
+            if(meta==null||meta.length!=3)continue;
+            if(plan.countries!=null&&!plan.countries.contains(meta[1]))continue;
+            if(!plan.groups.contains(meta[2]))continue;
+            java.net.URI uri=bulkHttps(url);
+            if(uri==null||uri.getPath()==null||!uri.getPath().toLowerCase(Locale.ROOT).endsWith(".m3u8"))continue;
+            if(BULK_BLOCKED.matcher(meta[0].toLowerCase(Locale.ROOT)).find()
+                ||BULK_BLOCKED.matcher((uri.getHost()+"/"+uri.getPath()).toLowerCase(Locale.ROOT)).find())continue;
+            candidates.put(url,M3U_META+new JSONObject().put("name",meta[0])
+                .put("country",meta[1]).put("category",meta[2]).toString());
+        }
+        return candidates;
+    }
+    private void showReviewedM3uSearch(Button countrySearch,Button download){
+        if(isFinishing()||isDestroyed()||!bulkReady())return;
+        if(!countrySearch.isEnabled()||!download.isEnabled()){
+            Toast.makeText(this,"Mevcut işlem tamamlanınca tekrar deneyin.",Toast.LENGTH_SHORT).show();return;
+        }
+        EditText input=new EditText(this);
+        input.setSingleLine(true);
+        input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(500)});
+        input.setHint("Örn. Tayland eğitim kanalları");
+        input.setText("Tüm dünya");
+        android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this)
+            .setTitle("AI • M3U adayları")
+            .setMessage("Ülke, ülkeler, kıta veya tüm dünya yazın. Yalnızca mevcut incelenmiş adres havuzu kullanılır; internetin tamamı taranmaz. Adaylar henüz oynatma testinden geçmiş değildir.")
+            .setView(input).setNegativeButton("İptal",null).setPositiveButton("Adayları bul",null).create();
+        dialog.show();
+        dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            String query=input.getText().toString().trim();
+            try{
+                CommonAiCommand plan=CommonAiCommand.parse(query,true);
+                if(plan.minHeight!=null){input.setError("Çözünürlük ölçümü kalite testinde yapılır.");return;}
+                LinkedHashMap<String,String> candidates=reviewedM3uCandidates(plan);
+                TreeMap<String,Integer> countries=new TreeMap<>();
+                for(String value:candidates.values()){
+                    JSONObject meta=channelMetadata(value);
+                    if(meta!=null){
+                        String code=meta.optString("country");
+                        countries.put(code,countries.getOrDefault(code,0)+1);
+                    }
+                }
+                StringBuilder report=new StringBuilder("Kapsam: ").append(plan.scope)
+                    .append("\nİncelenen adres havuzu: ").append(worldTvApprovedSources().size())
+                    .append("\nBenzersiz M3U8 adayı: ").append(candidates.size())
+                    .append("\nAday bulunan ülke: ").append(countries.size())
+                    .append("\nOynatma testi: Henüz yapılmadı.\n");
+                for(Map.Entry<String,Integer> item:countries.entrySet())
+                    report.append("\n").append(CommonAiCommand.countryName(item.getKey())).append(": ").append(item.getValue());
+                report.append("\n\nYalnızca mevcut adres havuzu işlendi. Tarama kendiliğinden başlamaz.");
+                dialog.dismiss();
+                android.app.AlertDialog.Builder summary=new android.app.AlertDialog.Builder(this)
+                    .setTitle("M3U aday sonucu").setMessage(report.toString()).setNegativeButton("Kapat",null);
+                if(!candidates.isEmpty())summary.setPositiveButton("Aday listesini hazırla",(d,w)->{
+                    if(!bulkReady()||!countrySearch.isEnabled()||!download.isEnabled())return;
+                    syncWorldTvFoldersIfNeeded();
+                    if(!storageOK)return;
+                    for(Map.Entry<String,LinkedHashMap<String,String>> old:saved.entrySet()){
+                        if(old.getKey().startsWith(AI_REVIEWED_M3U_PREFIX)&&old.getValue().equals(candidates)){
+                            selected.clear();selected.add(old.getKey());renderFolders();
+                            result.append("\nAynı aday listesi zaten kayıtlı ve seçildi. Kalite testini siz başlatın.");
+                            return;
+                        }
+                    }
+                    int before=saved.size();
+                    addFolder(AI_REVIEWED_M3U_PREFIX+plan.scope,candidates);
+                    if(saved.size()>before)result.append("\nAday listesi seçildi. Kalite testini siz başlatın.");
+                });
+                summary.show();
+            }catch(IllegalArgumentException e){input.setError(e.getMessage());}
+            catch(Exception e){input.setError("Aday listesi okunamadı. Kayıtlar değişmedi.");}
+        });
     }
 
     private void showAiCenterReview(EditText command,Button countrySearch,Button download){
