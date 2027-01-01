@@ -454,8 +454,7 @@ public class MainActivity extends Activity {
         command.setTextSize(14); layout.addView(command,new LinearLayout.LayoutParams(-1,dp(34)));
         Button countrySearch=new Button(this); countrySearch.setText("ÜLKE BAZLI KANAL ARA"); LinearLayout aiRow=new LinearLayout(this); aiRow.setOrientation(LinearLayout.HORIZONTAL); layout.addView(aiRow,new LinearLayout.LayoutParams(-1,dp(34)));
         countrySearch.setTextSize(12); aiRow.addView(countrySearch,new LinearLayout.LayoutParams(0,-1,1));
-        Button aiSettings = new Button(this); aiSettings.setText("AI AYARLARI / BAĞLANTI TESTİ"); aiSettings.setTextSize(12); aiRow.addView(aiSettings,new LinearLayout.LayoutParams(0,-1,1));
-        aiSettings.setOnClickListener(v -> showAiSettings());
+        Button aiSettings = new Button(this); aiSettings.setText("AI MERKEZİ / AYARLAR"); aiSettings.setTextSize(12); aiRow.addView(aiSettings,new LinearLayout.LayoutParams(0,-1,1));
         EditText address = new EditText(this);
         address.setSingleLine(true);
         address.setTextColor(Color.WHITE);
@@ -465,6 +464,7 @@ public class MainActivity extends Activity {
         Button download = new Button(this);
         download.setText("M3U İNDİR VE LİSTELE");
         addFixedButton(layout,download);
+        aiSettings.setOnClickListener(v -> showAiCenter(command,countrySearch,download));
         Button xtream = new Button(this); xtream.setText("XTREAM CODES (İZİNLİ HESAP)"); addFixedButton(layout,xtream);
         xtream.setOnClickListener(v -> {
             LinearLayout fields=new LinearLayout(this); fields.setOrientation(LinearLayout.VERTICAL);
@@ -1488,6 +1488,59 @@ public class MainActivity extends Activity {
                         }).show();
                 });
             },"ai-backup-restore").start();
+        });
+    }
+
+    // World TV AI restoration: expose existing Scanner review tools in one menu.
+    // No new source discovery, automatic imports, permission changes or shared secrets.
+    private void showAiCenter(EditText command,Button countrySearch,Button download){
+        if(isFinishing()||isDestroyed())return;
+        String[] items={
+            "Katalog / kayıt inceleme",
+            "PocketPal ayarları ve bağlantı testi",
+            "AI ayarlarını yedekle / geri yükle",
+            "Katalog envanteri",
+            "Ortak yayıncı kaynak dizini (bilgi)"
+        };
+        new android.app.AlertDialog.Builder(this).setTitle("AI MERKEZİ")
+            .setItems(items,(d,w)->{
+                switch(w){
+                    case 0: showAiCenterReview(command,countrySearch,download);break;
+                    case 1: showAiSettings();break;
+                    case 2: showAiBackupMenu();break;
+                    case 3: new android.app.AlertDialog.Builder(this)
+                        .setTitle("Katalog envanteri").setMessage(extraCatalogInventory())
+                        .setPositiveButton("Tamam",null).show();break;
+                    case 4: showPublisherDirectory();break;
+                }
+            }).setNegativeButton("Kapat",null).show();
+    }
+
+    private void showAiCenterReview(EditText command,Button countrySearch,Button download){
+        if(!countrySearch.isEnabled()||!download.isEnabled()){
+            Toast.makeText(this,"Mevcut işlem tamamlanınca tekrar deneyin.",Toast.LENGTH_SHORT).show();
+            return;
+        }
+        EditText input=new EditText(this);
+        input.setSingleLine(true);
+        input.setHint("Örn. Almanya eğitim kanallarını ara");
+        input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(500)});
+        input.setText(command.getText().toString());
+        android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this)
+            .setTitle("AI • Katalog / kayıt inceleme")
+            .setMessage("Ülke, kıta veya kategori belirtin. Kanal adları ve mevcut kayıtlar incelenir; yeni yayın adresi üretilmez veya tarama başlatılmaz.")
+            .setView(input).setNegativeButton("İptal",null).setPositiveButton("İncele",null).create();
+        dialog.show();
+        dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            String query=input.getText().toString().trim();
+            if(query.isEmpty()){input.setError("Bir komut yazın.");return;}
+            if(!countrySearch.isEnabled()||!download.isEnabled()){
+                dialog.dismiss();
+                Toast.makeText(this,"Mevcut işlem tamamlanınca tekrar deneyin.",Toast.LENGTH_SHORT).show();
+                return;
+            }
+            dialog.dismiss();
+            dispatchCommonAi(query,countrySearch,download);
         });
     }
 
