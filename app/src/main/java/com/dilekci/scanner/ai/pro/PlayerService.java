@@ -95,6 +95,11 @@ public class PlayerService extends Service {
         return evidence;
     }
     private String errorDetail = "";
+    // Operation labels contain no stream addresses or credentials.
+    private String operation = "başlangıç";
+    private String systemDetail(Exception e) {
+        return "SYSTEM: " + e.getClass().getSimpleName() + " | İşlem: " + operation;
+    }
     private final Object timerTag = new Object();
 
     private volatile long deadline;
@@ -197,7 +202,7 @@ public class PlayerService extends Service {
                 return true;
 
             case PREVIEW:
-                changePreview(msg.getData());
+                if (active && msg.arg1 == token) changePreview(msg.getData());
                 return true;
 
             default:
@@ -207,6 +212,7 @@ public class PlayerService extends Service {
 
     private void changePreview(Bundle data) {
         Surface old = preview;
+        Exception previewFailure = null;
         surfaceVersion++;
         if (active && windowStarted) {
             // A detached or replaced preview cannot prove continuous rendering.
@@ -227,6 +233,7 @@ public class PlayerService extends Service {
             preview = data.getParcelable("surface");
 
             if (player != null) {
+                operation = "önizleme yüzeyini bağlama";
                 arm(10000);
 
                 player.setSurface(
@@ -236,9 +243,11 @@ public class PlayerService extends Service {
 
         } catch (Exception e) {
             android.util.Log.w("DilekciPlayer", "Preview: " + e.getClass().getSimpleName());
+            previewFailure = e;
         } finally {
             if (old != null && old != preview) {
-                old.release();
+                try { old.release(); }
+                catch (RuntimeException e) { if (previewFailure == null) previewFailure = e; }
             }
 
             if (active) {
@@ -247,6 +256,8 @@ public class PlayerService extends Service {
                 disarm();
             }
         }
+        if (previewFailure != null && active)
+            finishWithDetail(generation, "error", 0, 0, systemDetail(previewFailure));
     }
 
     private void play(Bundle data) {
@@ -273,14 +284,22 @@ public class PlayerService extends Service {
             data.setClassLoader(
                 Surface.class.getClassLoader());
 
+            operation = "önizleme yüzeyini okuma";
             preview = data.getParcelable("surface");
+            if (preview == null || !preview.isValid()) {
+                finishWithDetail(g, "unverified", 0, 0, "Doğrulama: önizleme yüzeyi geçersiz");
+                return;
+            }
 
+            operation = "oynatıcı oluşturma";
             player = new MediaPlayer();
 
+            operation = "veri kaynağı hazırlama";
             player.setDataSource(
                 this,
                 Uri.parse(data.getString("url")));
 
+            operation = "oynatıcı ayarları";
             player.setVolume(0, 0);
 
             player.setWakeMode(
@@ -288,6 +307,7 @@ public class PlayerService extends Service {
                 PowerManager.PARTIAL_WAKE_LOCK);
 
             if (preview != null && preview.isValid()) {
+                operation = "ilk önizleme yüzeyini bağlama";
                 player.setSurface(preview);
             }
 
@@ -309,22 +329,24 @@ public class PlayerService extends Service {
                 return true;
             });
 
-            player.setOnCompletionListener(p -> { if (p == player) finish(g, "error", 0, 0); });
+            player.setOnCompletionListener(p -> { if (active && g == generation && p == player) finish(g, "error", 0, 0); });
 
             player.setOnPreparedListener(p -> {
                 if (!active || g != generation || p != player) return;
 
                 try {
                     reportPhase("İlk görüntü bekleniyor");
+                    operation = "oynatmayı başlatma";
                     p.start();
                     sample(g);
 
                 } catch (Exception e) {
-                    errorDetail = (e instanceof IllegalStateException ? "SYSTEM: " : "") + e.getClass().getSimpleName();
+                    errorDetail = (e instanceof IllegalStateException ? systemDetail(e) : e.getClass().getSimpleName() + " | İşlem: " + operation);
                     finish(g, "error", 0, 0);
                 }
             });
 
+            operation = "asenkron hazırlık";
             player.prepareAsync();
 
             handler.postAtTime(() ->
@@ -333,7 +355,7 @@ public class PlayerService extends Service {
                 SystemClock.uptimeMillis() + 95000);
 
         } catch (Exception e) {
-            errorDetail = (e instanceof IllegalStateException ? "SYSTEM: " : "") + e.getClass().getSimpleName();
+            errorDetail = (e instanceof IllegalStateException ? systemDetail(e) : e.getClass().getSimpleName() + " | İşlem: " + operation);
             finish(g, "error", 0, 0);
         }
     }
@@ -349,6 +371,7 @@ public class PlayerService extends Service {
         handler.postAtTime(() -> {
             if (!active || g != generation || player == null) return;
             try {
+                operation = "oynatma konumu ve durumunu okuma";
                 int pos = player.getCurrentPosition();
                 int width = player.getVideoWidth(), height = player.getVideoHeight();
                 if (!frameRendered || buffering || !player.isPlaying()) {
@@ -403,7 +426,8 @@ public class PlayerService extends Service {
                             if (result != PixelCopy.SUCCESS) {
                                 if ((result == PixelCopy.ERROR_SOURCE_NO_DATA || result == PixelCopy.ERROR_TIMEOUT)
                                         && retryStartup(g, "PixelCopy " + result)) return;
-                                finishWithDetail(g, "unverified", width, height, "Doğrulama: PixelCopy hata kodu " + result);
+                                // Capture failure is not proof that the channel failed.
+                                finishWithDetail(g, "error", width, height, "SYSTEM: PixelCopy hata kodu " + result);
                                 return;
                             }
                             int[] pixels = new int[PIXEL_COUNT];
@@ -443,7 +467,7 @@ public class PlayerService extends Service {
                             }
                             if (now - lastVisualChange >= 6000L) {
                                 finishWithDetail(g, "unverified", width, height,
-                                    "Doğrulama: 6 sn yeterli görüntü değişimi yok"
+                                    "Doğrulama beklemede: 6 sn yeterli görüntü değişimi yok"
                                     + " | En yüksek piksel farkı: " + peakChangedPixels + "/" + PIXEL_COUNT
                                     + " | En yüksek aktif bölge: " + peakActiveRegions + "/" + TILE_COUNT
                                     + " | Hareket örneği: " + motionEvents
@@ -464,17 +488,17 @@ public class PlayerService extends Service {
                             }
                             sample(g);
                         } catch (RuntimeException ex) {
-                            if (active && g == generation) finishWithDetail(g, "unverified", width, height, "Doğrulama: örnekleme hatası " + ex.getClass().getSimpleName());
+                            if (active && g == generation) finishWithDetail(g, "error", width, height, "SYSTEM: görüntü örnekleme hatası " + ex.getClass().getSimpleName());
                         } finally {
                             frame.recycle();
                         }
                     }, handler);
                 } catch (RuntimeException ex) {
                     frame.recycle();
-                    finishWithDetail(g, "unverified", width, height, "Doğrulama: PixelCopy istek hatası " + ex.getClass().getSimpleName());
+                    finishWithDetail(g, "error", width, height, "SYSTEM: PixelCopy istek hatası " + ex.getClass().getSimpleName());
                 }
             } catch (Exception e) {
-                errorDetail = (e instanceof IllegalStateException ? "SYSTEM: " : "") + e.getClass().getSimpleName();
+                errorDetail = (e instanceof IllegalStateException ? systemDetail(e) : e.getClass().getSimpleName() + " | İşlem: " + operation);
                 finish(g, "error", 0, 0);
             }
         }, timerTag, SystemClock.uptimeMillis() + delay);

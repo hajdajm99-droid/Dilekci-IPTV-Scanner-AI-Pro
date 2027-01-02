@@ -106,6 +106,8 @@ public class ScanService extends Service {
     private int exportFailureStreak;
     private boolean dirty;
     private final Runnable deadline = () -> recover("Oynatıcı zaman aşımı");
+    private final Runnable nextTask = this::next;
+    private final Runnable connectTask = this::connect;
     private Messenger replies;
     // Diagnostic state stays on the existing scan worker; never changes test outcomes.
     private long diagnosticStartedAt, diagnosticPhaseAt, diagnosticLongestMs;
@@ -185,23 +187,35 @@ public class ScanService extends Service {
         ServiceConnection c=connection;connection=null;remote=null;
         if(c!=null)try{unbindService(c);}catch(Exception ignored){}
     }
+    // A broken verification environment must never consume pending channels.
+    private void pauseForSystem(String reason){
+        end("Tarama güvenli şekilde duraklatıldı: "+reason
+            +" | Bekleyen kanal sonuçlandırılmadı. Önizlemeyi kontrol edin; Bekleyene devam et ile sürdürün."
+            +" | "+index+"/"+total+counters());
+    }
     private void recover(String reason){
         if(!running||destroyed)return;
         boolean had=inFlight;
         String recoveryDiagnosis=had?diagnosis():"";
         if(had)closeDiagnosis("Kurtarma: "+diagnosticPhase);
-        inFlight=false;token++;disconnect();
+        inFlight=false;token++;
+        // Discard only obsolete playback work; preserve separately queued user actions.
+        handler.removeCallbacks(nextTask);
+        handler.removeCallbacks(connectTask);
+        handler.removeCallbacks(deadline);
+        // Stop the previous request before disconnecting; late replies are invalidated.
+        if(remote!=null)try{remote.send(Message.obtain(null,PlayerService.STOP));}catch(Exception ignored){}
+        disconnect();
         if(had){
             recoveries++;checkingRecovery=true;consecutiveErrors=0;
             if(++systemRetries>2){
-                if(currentUrl==null){end("Sistem kurtarılamadı."+counters());return;}
-                // Preserve a distinct, durable outcome; never export as a passed channel.
-                finish("system_deferred",0,0,reason);
+                // Leave this row pending. A failed player must not advance the queue.
+                pauseForSystem("Oynatıcı üç denemede toparlanamadı: "+reason);
                 return;
             }
-        }else if(++connectionFailures>=3){end("Oynatıcı bağlantısı kurulamadı."+counters());return;}
+        }else if(++connectionFailures>=3){pauseForSystem("Oynatıcı bağlantısı kurulamadı.");return;}
         update(reason+" | "+index+"/"+total+counters()+recoveryDiagnosis);
-        handler.postDelayed(this::connect,1500);
+        handler.postDelayed(connectTask,1500);
     }
     private boolean receive(Message msg){
         if(msg.what==PlayerService.PHASE){
@@ -216,7 +230,13 @@ public class ScanService extends Service {
         if(!running||!inFlight||msg.arg1!=token)return true;
         Bundle data=msg.getData();String result=data.getString("result", "error");
         lastDetail=data.getString("detail", "");
-        if(result.startsWith("SYSTEM") || lastDetail.startsWith("SYSTEM:")){recover("Sistem hatası; kanal yeniden denenecek");return true;}
+        if(result.startsWith("SYSTEM") || lastDetail.startsWith("SYSTEM:")){recover("Sistem hatası; kanal yeniden denenecek: "+lastDetail);return true;}
+        if("unverified".equals(result)&&(lastDetail.startsWith("Doğrulama: önizleme yüzeyi")
+                ||lastDetail.startsWith("Doğrulama beklemede:"))){
+            pauseForSystem(lastDetail);return true;
+        }
+        Surface p=surface;
+        if(p==null||!p.isValid()){pauseForSystem("Sonuç alınırken önizleme yüzeyi kullanılamıyor.");return true;}
         if("error".equals(result)) consecutiveErrors++; else consecutiveErrors=0;
         if("strict_ok".equals(result) && data.getInt("height")>=720 && data.getInt("width")>0) checkingRecovery=false;
         if("strict_ok".equals(result) && (data.getInt("height")<720 || data.getInt("width")<=0)){
@@ -265,8 +285,10 @@ public class ScanService extends Service {
     }
     private void sendPreview(){
         if(remote==null||!inFlight||!running)return;
-        Message m=Message.obtain(null,PlayerService.PREVIEW);Bundle b=new Bundle();
-        Surface p=surface;b.putParcelable("surface",p!=null&&p.isValid()?p:null);m.setData(b);
+        Message m=Message.obtain(null,PlayerService.PREVIEW);m.arg1=token;Bundle b=new Bundle();
+        Surface p=surface;
+        if(p==null||!p.isValid()){pauseForSystem("Önizleme yüzeyi kullanılamıyor.");return;}
+        b.putParcelable("surface",p);m.setData(b);
         try{remote.send(m);}catch(Exception e){recover("Önizleme bağlantısı kesildi");}
     }
     @Override public void onCreate(){super.onCreate();worker=new HandlerThread("DilekciScan",android.os.Process.THREAD_PRIORITY_BACKGROUND);worker.start();handler=new Handler(worker.getLooper());commands=new Handler(worker.getLooper());replies=new Messenger(new Handler(worker.getLooper(),this::receive));instance=this;
@@ -366,12 +388,14 @@ public class ScanService extends Service {
     }
     private void playCurrent(){
         if(!running||destroyed||inFlight||remote==null||currentUrl==null)return;
+        Surface p=surface;
+        if(p==null||!p.isValid()){pauseForSystem("Önizleme yüzeyi kullanılamıyor.");return;}
         inFlight=true;int t=++token;
         lastDetail=""; // Do not display the previous channel's error as the current one.
         startDiagnosis();
         update("Test: "+currentName+" | "+(index+1)+"/"+total+counters()+diagnosis());
         Message m=Message.obtain(null,PlayerService.PLAY);m.arg1=t;m.replyTo=replies;
-        Bundle b=new Bundle();b.putString("url",currentUrl);Surface p=surface;b.putParcelable("surface",p!=null&&p.isValid()?p:null);m.setData(b);
+        Bundle b=new Bundle();b.putString("url",currentUrl);b.putParcelable("surface",p);m.setData(b);
         handler.removeCallbacks(deadline);handler.postDelayed(deadline,120000);
         try{remote.send(m);}catch(Exception e){recover("Oynatıcı bağlantısı kesildi");}
     }
@@ -392,8 +416,8 @@ public class ScanService extends Service {
         recordResult(result,width,height,currentUrl,currentName,currentCountry);
         maybeFlushResults();
         currentUrl=null;currentName=null;currentCountry=null;index++;
-        if(consecutiveErrors>=3){consecutiveErrors=0;recoveries++;disconnect();handler.postDelayed(this::connect,1500);return;}
-        handler.postDelayed(this::next,2500);
+        if(consecutiveErrors>=3){consecutiveErrors=0;recoveries++;disconnect();handler.postDelayed(connectTask,1500);return;}
+        handler.postDelayed(nextTask,2500);
     }
     private void recordResult(String result,int width,int height,String u,String name,String country){
         if("system_deferred".equals(result)){systemDeferred++;return;}
