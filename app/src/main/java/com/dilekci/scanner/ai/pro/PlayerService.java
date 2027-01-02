@@ -37,6 +37,61 @@ public class PlayerService extends Service {
     private int[] lastPixels, motionAnchorPixels;
     private int motionEvents, regionalMotionEvents, peakChangedPixels, peakActiveRegions;
     private static final long STABLE_MS = 60000L;
+    // An identical picture may be intentional. Never turn it into a pass,
+    // nor into a confirmed stream failure, based only on identical pixels.
+    private static final class VisualGapGuard {
+        static final int NORMAL = 0, WATCHING = 1, RECOVERED = 2;
+        private long lastMotion;
+        private boolean watching;
+        void reset(long now) { lastMotion = now; watching = false; }
+        int observe(long now, boolean moving) {
+            boolean gap = watching || now - lastMotion >= 6000L;
+            if (moving) {
+                lastMotion = now;
+                watching = false;
+                return gap ? RECOVERED : NORMAL;
+            }
+            watching = gap;
+            return gap ? WATCHING : NORMAL;
+        }
+        boolean isWatching() { return watching; }
+    }
+    private final VisualGapGuard visualGap = new VisualGapGuard();
+    private boolean visualGapReported;
+    private int gapRecoveries;
+    private long lastMetricAt;
+    private String frameMetricDetail = "kare sayacı henüz okunmadı";
+    private int previousFrames = -1, previousDropped = -1;
+
+    // Device-dependent telemetry only. Counters cannot prove a fresh Surface
+    // buffer and must never grant a strict pass or determine a channel failure.
+    private void sampleFrameMetrics(long now) {
+        if (now - lastMetricAt < 3000L && lastMetricAt != 0L) return;
+        lastMetricAt = now;
+        if (Build.VERSION.SDK_INT < 26 || player == null) {
+            frameMetricDetail = "kare sayacı desteklenmiyor";
+            return;
+        }
+        try {
+            PersistableBundle metrics = player.getMetrics();
+            int frames = metrics == null ? -1 : metrics.getInt(MediaPlayer.MetricsConstants.FRAMES, -1);
+            int dropped = metrics == null ? -1 : metrics.getInt(MediaPlayer.MetricsConstants.FRAMES_DROPPED, -1);
+            if (frames < 0) {
+                frameMetricDetail = "kare sayacı mevcut değil";
+            } else {
+                frameMetricDetail = "oynatılan kare: " + frames
+                    + (previousFrames >= 0 && frames >= previousFrames
+                        ? " (önceki ölçüme göre +" + (frames - previousFrames) + ")" : "")
+                    + (dropped >= 0 ? " | atlanan kare: " + dropped : "")
+                    + (previousDropped >= 0 && dropped >= previousDropped
+                        ? " (+" + (dropped - previousDropped) + ")" : "");
+            }
+            previousFrames = frames;
+            previousDropped = dropped;
+        } catch (RuntimeException ignored) {
+            frameMetricDetail = "kare sayacı okunamadı";
+        }
+    }
     private static final int MAX_STARTUP_RETRIES = 3;
     private static final long STARTUP_RETRY_LIMIT_MS = 30000L;
     private long startupStartedAt;
@@ -268,6 +323,12 @@ public class PlayerService extends Service {
         errorDetail = "";
         frameRendered = buffering = windowStarted = false;
         stableSince = lastVisualChange = 0L;
+        visualGap.reset(0L);
+        visualGapReported = false;
+        gapRecoveries = 0;
+        lastMetricAt = 0L;
+        previousFrames = previousDropped = -1;
+        frameMetricDetail = "kare sayacı henüz okunmadı";
         startupStartedAt = SystemClock.elapsedRealtime();
         startupRetries = 0;
         firstLowAt = 0L;
@@ -349,9 +410,18 @@ public class PlayerService extends Service {
             operation = "asenkron hazırlık";
             player.prepareAsync();
 
-            handler.postAtTime(() ->
-                finishWithDetail(g, frameRendered ? "unverified" : "timeout", 0, 0,
-                    frameRendered ? "Doğrulama: 95 sn içinde tamamlanmadı" : "Zaman aşımı: ilk görüntü oluşmadı"), timerTag,
+            handler.postAtTime(() -> {
+                if (!active || g != generation) return;
+                if (visualGap.isWatching()) {
+                    finishWithDetail(g, "unverified", 0, 0,
+                        "Doğrulama beklemede: sabit görüntü ayrımı sonuçlanmadı | " + frameMetricDetail);
+                } else {
+                    finishWithDetail(g, frameRendered ? "unverified" : "timeout", 0, 0,
+                        frameRendered ? "Doğrulama: 95 sn içinde tamamlanmadı"
+                            + (gapRecoveries > 0 ? " | Görüntü geri geldi; yeni 60 sn test tamamlanamadı" : "")
+                            : "Zaman aşımı: ilk görüntü oluşmadı");
+                }
+            }, timerTag,
                 SystemClock.uptimeMillis() + 95000);
 
         } catch (Exception e) {
@@ -363,8 +433,7 @@ public class PlayerService extends Service {
     private void sample(int g) {
         int delay = SAMPLE_DELAYS_MS[sampleIndex];
         if (windowStarted && SystemClock.elapsedRealtime() - lastVisualChange >= 2500L) {
-            // Brief denser sampling when movement is uncertain; do not extend
-            // the six-second rejection deadline or the total test deadline.
+            // Denser sampling during ambiguous pictures; total deadline stays fixed.
             delay = 500 + (sampleIndex % 4) * 200;
         }
         sampleIndex = (sampleIndex + 1) % SAMPLE_DELAYS_MS.length;
@@ -443,10 +512,13 @@ public class PlayerService extends Service {
                                 return;
                             }
                             long now = SystemClock.elapsedRealtime();
+                            boolean moving = false;
                             if (!windowStarted) {
                                 reportPhase("60 sn kesintisiz görüntü testi (" + width + "x" + height + ")");
                                 windowStarted = true;
                                 stableSince = lastVisualChange = now;
+                                visualGap.reset(now);
+                                sampleFrameMetrics(now);
                                 startPosition = pos;
                                 motionAnchorPixels = pixels;
                             } else {
@@ -458,28 +530,43 @@ public class PlayerService extends Service {
                                     Math.max(recent.changed, anchor.changed));
                                 peakActiveRegions = Math.max(peakActiveRegions,
                                     Math.max(recent.regions, anchor.regions));
-                                if (recent.moving() || anchor.moving()) {
+                                moving = recent.moving() || anchor.moving();
+                                if (moving) {
                                     motionEvents++;
                                     if (!recent.global() && !anchor.global()) regionalMotionEvents++;
                                     lastVisualChange = now;
                                     motionAnchorPixels = pixels;
                                 }
                             }
-                            if (now - lastVisualChange >= 6000L) {
-                                finishWithDetail(g, "unverified", width, height,
-                                    "Doğrulama beklemede: 6 sn yeterli görüntü değişimi yok"
-                                    + " | En yüksek piksel farkı: " + peakChangedPixels + "/" + PIXEL_COUNT
-                                    + " | En yüksek aktif bölge: " + peakActiveRegions + "/" + TILE_COUNT
-                                    + " | Hareket örneği: " + motionEvents
-                                    + " (bölgesel: " + regionalMotionEvents + ")");
-                                return;
+                            int visualState = visualGap.observe(now, moving);
+                            if (visualState == VisualGapGuard.WATCHING) {
+                                sampleFrameMetrics(now);
+                                if (!visualGapReported) {
+                                    visualGapReported = true;
+                                    reportPhase("Sabit görüntü gözleniyor; kesin donma değil | " + frameMetricDetail);
+                                }
+                            } else if (visualState == VisualGapGuard.RECOVERED) {
+                                // A new uninterrupted 60 s window must be earned.
+                                // Do not count seconds before the ambiguous gap.
+                                gapRecoveries++;
+                                visualGapReported = false;
+                                stableSince = now;
+                                startPosition = pos;
+                                frameCount = 0;
+                                reportPhase("Görüntü yeniden değişti; 60 sn sıkı test yeniden başladı");
                             }
                             frameCount++;
                             lastPixels = pixels;
                             lastPosition = pos;
                             long elapsed = now - stableSince;
                             if (elapsed >= STABLE_MS && frameCount >= 25) {
-                                if ((long)pos - startPosition < elapsed * 8 / 10) {
+                                if (visualGap.isWatching()) {
+                                    // Neither pixels nor the optional frame counter establishes
+                                    // presentation freshness. Keep the current row pending.
+                                    finishWithDetail(g, "unverified", width, height,
+                                        "Doğrulama beklemede: sabit görüntü ayrımı sonuçlanmadı | " + frameMetricDetail
+                                        + " | Hareket örneği: " + motionEvents);
+                                } else if ((long)pos - startPosition < elapsed * 8 / 10) {
                                     finish(g, "stalled", width, height);
                                 } else {
                                     finish(g, "strict_ok", width, height);
